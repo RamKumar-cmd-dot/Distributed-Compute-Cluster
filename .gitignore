@@ -1,0 +1,7 @@
+*.o
+*.exe
+/scheduler
+/worker
+/client
+/tmp/
+*.log

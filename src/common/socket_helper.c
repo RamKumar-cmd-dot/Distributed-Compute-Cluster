@@ -1,0 +1,221 @@
+#include "socket_helper.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/time.h>
+
+int send_all(int fd, const void *buf, size_t len) {
+    const char *ptr = (const char *)buf;
+    size_t total_sent = 0;
+    while (total_sent < len) {
+        ssize_t sent = send(fd, ptr + total_sent, len - total_sent, 0);
+        if (sent <= 0) {
+            if (sent < 0 && (errno == EINTR)) {
+                continue;
+            }
+            return -1;
+        }
+        total_sent += (size_t)sent;
+    }
+    return 0;
+}
+
+int recv_all(int fd, void *buf, size_t len) {
+    char *ptr = (char *)buf;
+    size_t total_recvd = 0;
+    while (total_recvd < len) {
+        ssize_t recvd = recv(fd, ptr + total_recvd, len - total_recvd, 0);
+        if (recvd <= 0) {
+            if (recvd < 0 && (errno == EINTR)) {
+                continue;
+            }
+            return (recvd == 0) ? 0 : -1;
+        }
+        total_recvd += (size_t)recvd;
+    }
+    return (int)total_recvd;
+}
+
+int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, uint32_t payload_len) {
+    MsgHeader hdr;
+    hdr.magic = htonl(PROTO_MAGIC);
+    hdr.msg_type = htons(msg_type);
+    hdr.status = htons(status);
+    hdr.payload_len = htonl(payload_len);
+
+    if (send_all(fd, &hdr, sizeof(hdr)) < 0) {
+        return -1;
+    }
+    if (payload_len > 0 && payload != NULL) {
+        if (send_all(fd, payload, payload_len) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
+    MsgHeader hdr;
+    int res = recv_all(fd, &hdr, sizeof(hdr));
+    if (res <= 0) {
+        return res; /* 0 for closed socket, -1 for error */
+    }
+
+    hdr.magic = ntohl(hdr.magic);
+    hdr.msg_type = ntohs(hdr.msg_type);
+    hdr.status = ntohs(hdr.status);
+    hdr.payload_len = ntohl(hdr.payload_len);
+
+    if (hdr.magic != PROTO_MAGIC) {
+        return -1; /* invalid protocol magic */
+    }
+
+    if (hdr_out) {
+        *hdr_out = hdr;
+    }
+
+    if (payload_out) {
+        *payload_out = NULL;
+        if (hdr.payload_len > 0) {
+            void *buf = malloc(hdr.payload_len + 1);
+            if (!buf) {
+                return -1;
+            }
+            if (recv_all(fd, buf, hdr.payload_len) <= 0) {
+                free(buf);
+                return -1;
+            }
+            ((char *)buf)[hdr.payload_len] = '\0';
+            *payload_out = buf;
+        }
+    } else if (hdr.payload_len > 0) {
+        /* Discard payload if caller doesn't want it */
+        char scratch[512];
+        uint32_t remaining = hdr.payload_len;
+        while (remaining > 0) {
+            size_t to_read = remaining < sizeof(scratch) ? remaining : sizeof(scratch);
+            if (recv_all(fd, scratch, to_read) <= 0) {
+                return -1;
+            }
+            remaining -= to_read;
+        }
+    }
+
+    return 1; /* Success */
+}
+
+int create_tcp_listener(int port, int backlog) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    if (listen(fd, backlog) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+int connect_tcp(const char *ip, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) {
+        close(fd);
+        return -1;
+    }
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+int set_socket_timeout(int fd, int timeout_sec) {
+    struct timeval tv;
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int set_socket_nonblocking(int fd, bool nonblock) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    flags = nonblock ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return fcntl(fd, F_SETFL, flags);
+}
+
+int create_udp_broadcast_socket(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    int opt = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int create_udp_listener(int port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}

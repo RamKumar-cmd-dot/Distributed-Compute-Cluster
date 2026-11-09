@@ -1,0 +1,191 @@
+#ifndef OSN_PROTOCOL_H
+#define OSN_PROTOCOL_H
+
+#include <stdint.h>
+#include "common.h"
+
+#define PROTO_MAGIC 0x4F534E31  /* ASCII "OSN1" */
+
+/* Protocol Status Codes */
+typedef enum {
+    STATUS_OK = 0,
+    STATUS_ERR_QUEUE_FULL = 1,
+    STATUS_ERR_NOT_FOUND = 2,
+    STATUS_ERR_INVALID_REQ = 3,
+    STATUS_ERR_NO_WORKERS = 4,
+    STATUS_ERR_AUTH = 5,
+    STATUS_ERR_GENERIC = 6
+} StatusCode;
+
+/* Wire Message Types */
+typedef enum {
+    /* Discovery (UDP) */
+    MSG_DISCOVERY_REQ = 100,
+    MSG_DISCOVERY_RESP,
+
+    /* Client <-> Scheduler (TCP) */
+    MSG_CLIENT_LOGIN_REQ = 200,
+    MSG_CLIENT_LOGIN_RESP,
+    MSG_JOB_SUBMIT_REQ,
+    MSG_JOB_SUBMIT_RESP,
+    MSG_JOB_STATUS_REQ,
+    MSG_JOB_STATUS_RESP,
+    MSG_NODES_REQ,
+    MSG_NODES_RESP,
+    MSG_LOGS_REQ,
+    MSG_LOGS_DATA,
+    MSG_LOGS_EOF,
+    MSG_CANCEL_REQ,
+    MSG_CANCEL_RESP,
+    MSG_MIGRATE_REQ,
+    MSG_MIGRATE_RESP,
+    MSG_CRON_LIST_REQ,
+    MSG_CRON_LIST_RESP,
+    MSG_CRON_CANCEL_REQ,
+    MSG_CRON_CANCEL_RESP,
+    MSG_EVENT_PUSH,
+
+    /* Worker <-> Scheduler (TCP) */
+    MSG_WORKER_REGISTER_REQ = 300,
+    MSG_WORKER_REGISTER_RESP,
+    MSG_WORKER_HEARTBEAT,
+    MSG_WORKER_JOB_DISPATCH,
+    MSG_WORKER_JOB_OUTPUT,
+    MSG_WORKER_JOB_STATUS_UPDATE,
+    MSG_WORKER_DRAIN_NOTIFY,
+    MSG_WORKER_CACHE_REPORT,
+    MSG_WORKER_CACHE_MISS,
+    MSG_WORKER_JOB_KILL,
+    MSG_WORKER_JOB_MIGRATE_CMD,
+    MSG_WORKER_CHECKPOINT_DATA
+} MsgType;
+
+/* Wire Header (12 bytes) */
+typedef struct {
+    uint32_t magic;         /* PROTO_MAGIC */
+    uint16_t msg_type;      /* MsgType */
+    uint16_t status;        /* StatusCode */
+    uint32_t payload_len;   /* bytes following header */
+} __attribute__((packed)) MsgHeader;
+
+/* Payload Structs */
+
+/* Discovery */
+typedef struct {
+    char sender_type[16];   /* "worker" or "client" */
+} __attribute__((packed)) DiscoveryReqPayload;
+
+typedef struct {
+    char scheduler_ip[64];
+    int tcp_port;
+} __attribute__((packed)) DiscoveryRespPayload;
+
+/* Client Login */
+typedef struct {
+    char username[MAX_USERNAME_LEN];
+} __attribute__((packed)) LoginReqPayload;
+
+typedef struct {
+    char message[128];
+} __attribute__((packed)) LoginRespPayload;
+
+/* Worker Registration */
+typedef struct {
+    int cores;
+    int ram_mb;
+    int gpu;
+} __attribute__((packed)) WorkerRegisterReqPayload;
+
+typedef struct {
+    int worker_id;
+} __attribute__((packed)) WorkerRegisterRespPayload;
+
+/* Worker Heartbeat */
+typedef struct {
+    int worker_id;
+    int cpu_load;               /* 0 - 100% */
+    int running_jobs_count;
+    /* Followed immediately by running_jobs_count * JobTelemetryItem */
+} __attribute__((packed)) WorkerHeartbeatPayload;
+
+typedef struct {
+    int job_id;
+    JobTelemetry telemetry;
+} __attribute__((packed)) JobTelemetryItem;
+
+/* Job Submission */
+typedef struct {
+    char user[MAX_USERNAME_LEN];
+    char binary_path[MAX_PATH_LEN];
+    char binary_hash[MAX_HASH_LEN];
+    int cores;
+    int ram_mb;
+    int time_sec;
+    int prio;
+    int gpu;
+    bool is_preemptible;
+    int group_id;
+    int num_dependencies;
+    int depends_on[MAX_DEPENDENCIES];
+    int cron_interval_sec;      /* 0 if normal job */
+} __attribute__((packed)) JobSubmitReqPayload;
+
+typedef struct {
+    int job_id;                 /* or template_id for cron */
+    bool is_cron;
+    bool is_waiting;
+    char message[128];
+} __attribute__((packed)) JobSubmitRespPayload;
+
+/* Job Dispatch (Scheduler -> Worker) */
+typedef struct {
+    int job_id;
+    char binary_name[MAX_PATH_LEN];
+    char binary_hash[MAX_HASH_LEN];
+    bool is_cached;             /* true if worker already has cached binary */
+    bool is_path_command;       /* true if bare PATH command (no transfer) */
+    int cores;
+    int ram_mb;
+    int time_sec;
+    bool has_checkpoint;
+    uint32_t binary_file_size;   /* bytes of binary payload following struct */
+    uint32_t checkpoint_size;    /* bytes of checkpoint payload following binary */
+} __attribute__((packed)) JobDispatchPayload;
+
+/* Output Streaming Chunk (Worker -> Sched -> Client) */
+typedef struct {
+    int job_id;
+    uint32_t chunk_len;
+    /* followed by chunk_len bytes of log text */
+} __attribute__((packed)) JobOutputPayload;
+
+/* Job Status Update (Worker -> Scheduler) */
+typedef struct {
+    int job_id;
+    JobState state;
+    int exit_code;
+    int term_signal;
+    uint32_t peak_ram_mb;
+    char diagnosis[MAX_DIAGNOSIS_LEN];
+} __attribute__((packed)) JobStatusUpdatePayload;
+
+/* Event Push (Scheduler -> Client) */
+typedef struct {
+    int job_id;
+    char event_text[256];
+} __attribute__((packed)) EventPushPayload;
+
+/* Node info item for cluster status */
+typedef struct {
+    int id;
+    WorkerState state;
+    int cores_free;
+    int cores_total;
+    int ram_free_mb;
+    int ram_total_mb;
+    int gpu_free;
+    int gpu_total;
+    int running_jobs;
+} __attribute__((packed)) NodeStatusItem;
+
+#endif /* OSN_PROTOCOL_H */
