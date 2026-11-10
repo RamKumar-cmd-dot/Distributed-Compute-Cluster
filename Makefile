@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -Wall -Wextra -pthread -Iinclude -O2 -g
 LDFLAGS ?= -pthread
 
-COMMON_SRCS = src/common/socket_helper.c src/common/log.c
+COMMON_SRCS = src/common/socket_helper.c src/common/log.c src/common/discovery.c
 COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 
 WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c
