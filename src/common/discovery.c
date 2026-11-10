@@ -23,12 +23,12 @@ static char responder_advertised_ip[64] = {0};
 /*
  * Section 2C: Scheduler Discovery (UDP) client implementation
  */
-int discover_scheduler(int discovery_port,
-                       const char *fallback_ip,
-                       int fallback_port,
-                       char *out_ip,
-                       int *out_port,
-                       const char *sender_type) {
+int client_discover_scheduler(int discovery_port,
+                              const char *fallback_ip,
+                              int fallback_port,
+                              char *out_ip,
+                              int *out_port,
+                              const char *sender_type) {
     int fd = create_udp_broadcast_socket();
     if (fd < 0) {
         if (fallback_ip && fallback_ip[0] != '\0' && fallback_port > 0) {

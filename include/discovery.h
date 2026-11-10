@@ -18,12 +18,12 @@
  * - If fallback_ip and fallback_port (>0) are provided, use them and return DISCOVERY_FALLBACK.
  * - Otherwise return DISCOVERY_ERROR.
  */
-int discover_scheduler(int discovery_port,
-                       const char *fallback_ip,
-                       int fallback_port,
-                       char *out_ip,
-                       int *out_port,
-                       const char *sender_type);
+int client_discover_scheduler(int discovery_port,
+                              const char *fallback_ip,
+                              int fallback_port,
+                              char *out_ip,
+                              int *out_port,
+                              const char *sender_type);
 
 /*
  * Starts the UDP discovery responder thread for the scheduler.

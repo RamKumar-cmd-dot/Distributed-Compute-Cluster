@@ -65,7 +65,7 @@ static void test_udp_discovery(void) {
 
     char discovered_ip[64] = {0};
     int discovered_port = 0;
-    int dres = discover_scheduler(disc_port, NULL, 0, discovered_ip, &discovered_port, "client");
+    int dres = client_discover_scheduler(disc_port, NULL, 0, discovered_ip, &discovered_port, "client");
     assert(dres == DISCOVERY_SUCCESS);
     assert(discovered_port == tcp_port);
     assert(strcmp(discovered_ip, "127.0.0.1") == 0);
@@ -76,7 +76,7 @@ static void test_udp_discovery(void) {
     /* Test fallback when discovery responder is stopped */
     char fb_ip[64] = {0};
     int fb_port = 0;
-    dres = discover_scheduler(disc_port, "10.0.0.1", 9090, fb_ip, &fb_port, "client");
+    dres = client_discover_scheduler(disc_port, "10.0.0.1", 9090, fb_ip, &fb_port, "client");
     assert(dres == DISCOVERY_FALLBACK);
     assert(strcmp(fb_ip, "10.0.0.1") == 0);
     assert(fb_port == 9090);

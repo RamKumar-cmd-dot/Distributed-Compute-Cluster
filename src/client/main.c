@@ -44,7 +44,7 @@ static bool is_valid_username(const char *name) {
 
 static int perform_discovery(int discovery_port, const char *fallback_ip, int fallback_port, char *out_ip, int *out_port) {
     printf("[Client] Looking for Scheduler via UDP discovery (port %d)...\n", discovery_port);
-    int dres = discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
+    int dres = client_discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
     if (dres == DISCOVERY_SUCCESS) {
         printf("[Client] Scheduler found at %s:%d.\n", out_ip, *out_port);
         return 0;
@@ -83,7 +83,7 @@ static int reconnect_scheduler(int discovery_port, const char *fallback_ip, int 
     printf("\n[Client] Connection lost. Reconnecting...\n");
     while (1) {
         sleep(1);
-        int dres = discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
+        int dres = client_discover_scheduler(discovery_port, fallback_ip, fallback_port, out_ip, out_port, "client");
         if (dres != DISCOVERY_ERROR) {
             int fd = connect_tcp(out_ip, *out_port);
             if (fd >= 0) {
