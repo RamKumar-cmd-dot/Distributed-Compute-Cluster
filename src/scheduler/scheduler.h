@@ -1,0 +1,59 @@
+#ifndef OSN_SCHEDULER_H
+#define OSN_SCHEDULER_H
+
+#include <stdbool.h>
+#include <pthread.h>
+#include "common.h"
+#include "protocol.h"
+
+typedef struct {
+    int sock_fd;
+    char username[MAX_USERNAME_LEN];
+    bool active;
+    time_t connected_at;
+} ConnectedClient;
+
+typedef struct {
+    int tcp_port;
+    int discovery_port;
+    SchedAlgo algo;
+    volatile bool running;
+    int listen_fd;
+    pthread_t listener_thread;
+
+    /* Worker management */
+    pthread_mutex_t workers_lock;
+    WorkerInfo workers[MAX_WORKERS];
+    int num_workers;
+    int next_worker_id;
+
+    /* Client management */
+    pthread_mutex_t clients_lock;
+    ConnectedClient clients[MAX_CLIENTS];
+    int num_clients;
+
+    /* Job Queue (Bounded 1024) */
+    pthread_mutex_t queue_lock;
+    JobInfo queue[MAX_JOB_QUEUE];
+    int queue_count;
+    int next_job_id;
+} SchedulerContext;
+
+/* Core scheduler API */
+int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int discovery_port);
+int scheduler_start(SchedulerContext *ctx);
+void scheduler_stop(SchedulerContext *ctx);
+void scheduler_destroy(SchedulerContext *ctx);
+
+/* Client management */
+bool scheduler_validate_username(const char *name);
+int scheduler_add_client(SchedulerContext *ctx, int sock_fd, const char *username);
+void scheduler_remove_client(SchedulerContext *ctx, int sock_fd);
+void scheduler_broadcast_event_to_user(SchedulerContext *ctx, const char *username, int job_id, const char *event_text);
+
+/* Worker management */
+int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRegisterReqPayload *req, const char *ip, int port);
+void scheduler_remove_worker(SchedulerContext *ctx, int worker_id);
+WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id);
+
+#endif /* OSN_SCHEDULER_H */

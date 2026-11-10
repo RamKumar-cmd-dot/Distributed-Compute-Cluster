@@ -14,3 +14,5 @@
 /tests/segfault
 /tests/divide_by_zero
 /tests/checkpoint_counter
+/tests/test_member_c_day1
+/tests/test_member_a_day2
