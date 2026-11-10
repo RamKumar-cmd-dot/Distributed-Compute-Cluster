@@ -11,9 +11,15 @@ WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 ALL_TARGETS = scheduler worker client
 TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter
 
-.PHONY: all tests clean
+.PHONY: all tests clean test
 
 all: $(ALL_TARGETS) tests
+
+test: $(COMMON_OBJS)
+	$(CC) $(CFLAGS) tests/test_member_c_day1.c $^ -o tests/test_member_c_day1 $(LDFLAGS)
+	./tests/test_member_c_day1
+	python3 tests/test_client_interactive.py
+	python3 tests/test_client_prompt_login.py
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -36,4 +42,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/client/*.o
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1
