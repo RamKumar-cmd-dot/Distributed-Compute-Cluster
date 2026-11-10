@@ -5,23 +5,35 @@ LDFLAGS ?= -pthread
 COMMON_SRCS = src/common/socket_helper.c src/common/log.c
 COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 
+WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c
+WORKER_OBJS = $(WORKER_SRCS:.c=.o)
+
 ALL_TARGETS = scheduler worker client
+TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter
 
-.PHONY: all clean
+.PHONY: all tests clean
 
-all: $(ALL_TARGETS)
+all: $(ALL_TARGETS) tests
 
 src/common/%.o: src/common/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/worker/%.o: src/worker/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 scheduler: src/scheduler/main.c $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-worker: src/worker/main.c $(COMMON_OBJS)
+worker: $(WORKER_OBJS) $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 client: src/client/main.c $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+tests/%: tests/%.c
+	$(CC) -Wall -Wextra -O2 -g $< -o $@
+
+tests: $(TEST_TARGETS)
+
 clean:
-	rm -f $(COMMON_OBJS) $(ALL_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/client/*.o
