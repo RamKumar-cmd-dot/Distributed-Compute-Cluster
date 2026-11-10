@@ -50,15 +50,21 @@ int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, ui
     hdr.status = htons(status);
     hdr.payload_len = htonl(payload_len);
 
+    if (payload_len == 0 || payload == NULL) {
+        return send_all(fd, &hdr, sizeof(hdr));
+    }
+
+    if (sizeof(hdr) + payload_len <= 65536) {
+        char buf[sizeof(hdr) + payload_len];
+        memcpy(buf, &hdr, sizeof(hdr));
+        memcpy(buf + sizeof(hdr), payload, payload_len);
+        return send_all(fd, buf, sizeof(hdr) + payload_len);
+    }
+
     if (send_all(fd, &hdr, sizeof(hdr)) < 0) {
         return -1;
     }
-    if (payload_len > 0 && payload != NULL) {
-        if (send_all(fd, payload, payload_len) < 0) {
-            return -1;
-        }
-    }
-    return 0;
+    return send_all(fd, payload, payload_len);
 }
 
 int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
