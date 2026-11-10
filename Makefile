@@ -15,8 +15,8 @@ TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak t
 
 all: $(ALL_TARGETS) tests
 
-test: $(COMMON_OBJS)
-	$(CC) $(CFLAGS) tests/test_member_c_day1.c $^ -o tests/test_member_c_day1 $(LDFLAGS)
+test: client $(COMMON_OBJS)
+	$(CC) $(CFLAGS) tests/test_member_c_day1.c src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_c_day1 $(LDFLAGS)
 	./tests/test_member_c_day1
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
