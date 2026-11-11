@@ -97,6 +97,302 @@ static int reconnect_scheduler(int discovery_port, const char *fallback_ip, int 
     }
 }
 
+/* Helper to wait for a specific response while handling async events */
+static int wait_for_response(int sock_fd, uint16_t expected_type, MsgHeader *hdr_out, void **payload_out) {
+    while (1) {
+        MsgHeader hdr;
+        void *payload = NULL;
+        int res = recv_msg(sock_fd, &hdr, &payload);
+        if (res <= 0) {
+            return -1;
+        }
+
+        if (hdr.msg_type == MSG_EVENT_PUSH && payload != NULL) {
+            EventPushPayload *evt = (EventPushPayload *)payload;
+            if (strncmp(evt->event_text, "[Event]", 7) == 0) {
+                printf("%s\n", evt->event_text);
+            } else {
+                printf("[Event] %s\n", evt->event_text);
+            }
+            fflush(stdout);
+            free(payload);
+            continue;
+        }
+
+        if (hdr.msg_type == expected_type) {
+            if (hdr_out) *hdr_out = hdr;
+            if (payload_out) *payload_out = payload;
+            else if (payload) free(payload);
+            return 0;
+        }
+
+        if (payload) free(payload);
+    }
+}
+
+/* Section 3: nodes command */
+static void handle_nodes_cmd(int sock_fd) {
+    if (send_msg(sock_fd, MSG_NODES_REQ, STATUS_OK, NULL, 0) < 0) {
+        fprintf(stderr, "[Client] Failed to send nodes request to scheduler.\n");
+        return;
+    }
+
+    MsgHeader hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_NODES_RESP, &hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving cluster nodes response.\n");
+        return;
+    }
+
+    if (hdr.status != STATUS_OK || !payload || hdr.payload_len < sizeof(uint32_t)) {
+        printf("--- Cluster Status ---\nNo workers registered in cluster.\n----------------------\n");
+        if (payload) free(payload);
+        return;
+    }
+
+    uint32_t count = ntohl(*(uint32_t *)payload);
+    printf("--- Cluster Status ---\n");
+    if (count == 0) {
+        printf("No workers registered in cluster.\n");
+    } else {
+        printf("%-6s %-10s %-18s %-18s %-16s %-5s\n",
+               "ID", "Status", "Cores (Free/Total)", "RAM (Free/Total)", "GPU (Free/Total)", "Jobs");
+        NodeStatusItem *items = (NodeStatusItem *)((uint8_t *)payload + sizeof(uint32_t));
+        for (uint32_t i = 0; i < count; i++) {
+            int wid = (int)ntohl(items[i].id);
+            WorkerState st = (WorkerState)ntohl(items[i].state);
+            int c_free = (int)ntohl(items[i].cores_free);
+            int c_tot = (int)ntohl(items[i].cores_total);
+            int r_free = (int)ntohl(items[i].ram_free_mb);
+            int r_tot = (int)ntohl(items[i].ram_total_mb);
+            int g_free = (int)ntohl(items[i].gpu_free);
+            int g_tot = (int)ntohl(items[i].gpu_total);
+            int jobs = (int)ntohl(items[i].running_jobs);
+
+            char cores_str[32], ram_str[32], gpu_str[32];
+            snprintf(cores_str, sizeof(cores_str), "%d / %d", c_free, c_tot);
+            snprintf(ram_str, sizeof(ram_str), "%d / %d", r_free, r_tot);
+            snprintf(gpu_str, sizeof(gpu_str), "%d / %d", g_free, g_tot);
+
+            printf("%-6d %-10s %-18s %-18s %-16s %-5d\n",
+                   wid, worker_state_str(st), cores_str, ram_str, gpu_str, jobs);
+        }
+    }
+    printf("----------------------\n");
+    free(payload);
+}
+
+/* Section 3: submit command */
+static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd_line) {
+    char copy[1024];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *tokens[64];
+    int num_tokens = 0;
+    char *saveptr = NULL;
+    char *tok = strtok_r(copy, " \t", &saveptr);
+    while (tok && num_tokens < 64) {
+        tokens[num_tokens++] = tok;
+        tok = strtok_r(NULL, " \t", &saveptr);
+    }
+
+    if (num_tokens < 2) {
+        printf("[Client] Usage: submit <binary> -cores <num> -ram <MB> -time <sec> -prio <1-3> [-gpu <num>]\n");
+        return;
+    }
+
+    char binary_path[MAX_PATH_LEN] = {0};
+    strncpy(binary_path, tokens[1], sizeof(binary_path) - 1);
+    if (binary_path[0] == '-') {
+        printf("[Client] Error: First argument must be binary path, not a flag.\n");
+        return;
+    }
+
+    int cores = 0;
+    int ram_mb = 0;
+    int time_sec = 0;
+    int prio = 0;
+    int gpu = 0;
+    bool is_preemptible = false;
+    int group_id = 0;
+    int cron_interval = 0;
+    int depends_on[MAX_DEPENDENCIES];
+    int num_deps = 0;
+
+    for (int i = 2; i < num_tokens; i++) {
+        if (strcmp(tokens[i], "-cores") == 0 && i + 1 < num_tokens) {
+            cores = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-ram") == 0 && i + 1 < num_tokens) {
+            ram_mb = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-time") == 0 && i + 1 < num_tokens) {
+            time_sec = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-prio") == 0 && i + 1 < num_tokens) {
+            prio = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-gpu") == 0 && i + 1 < num_tokens) {
+            gpu = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-preemptible") == 0) {
+            is_preemptible = true;
+        } else if (strcmp(tokens[i], "-group") == 0 && i + 1 < num_tokens) {
+            group_id = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-every") == 0 && i + 1 < num_tokens) {
+            cron_interval = atoi(tokens[++i]);
+        } else if (strcmp(tokens[i], "-depends-on") == 0 && i + 1 < num_tokens) {
+            char *dep_str = tokens[++i];
+            char *d_save = NULL;
+            char *d_tok = strtok_r(dep_str, ",", &d_save);
+            while (d_tok && num_deps < MAX_DEPENDENCIES) {
+                if (d_tok[0] == 'g') {
+                    depends_on[num_deps++] = atoi(d_tok + 1);
+                } else {
+                    depends_on[num_deps++] = atoi(d_tok);
+                }
+                d_tok = strtok_r(NULL, ",", &d_save);
+            }
+        }
+    }
+
+    if (cores <= 0) {
+        printf("[Client] Error: -cores <num> is required and must be > 0.\n");
+        return;
+    }
+    if (ram_mb <= 0) {
+        printf("[Client] Error: -ram <MB> is required and must be > 0.\n");
+        return;
+    }
+    if (time_sec <= 0) {
+        printf("[Client] Error: -time <sec> is required and must be > 0.\n");
+        return;
+    }
+    if (prio < 1 || prio > 3) {
+        printf("[Client] Error: -prio <1-3> is required (1 is highest, 3 is lowest).\n");
+        return;
+    }
+    if (gpu < 0) {
+        printf("[Client] Error: -gpu <num> must be >= 0.\n");
+        return;
+    }
+
+    JobSubmitReqPayload req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.user, sizeof(req.user), "%s", username);
+    snprintf(req.binary_path, sizeof(req.binary_path), "%s", binary_path);
+    req.cores = cores;
+    req.ram_mb = ram_mb;
+    req.time_sec = time_sec;
+    req.prio = prio;
+    req.gpu = gpu;
+    req.is_preemptible = is_preemptible;
+    req.group_id = group_id;
+    req.cron_interval_sec = cron_interval;
+    req.num_dependencies = num_deps;
+    for (int i = 0; i < num_deps; i++) {
+        req.depends_on[i] = depends_on[i];
+    }
+
+    if (send_msg(sock_fd, MSG_JOB_SUBMIT_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send submit request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_JOB_SUBMIT_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving submit response.\n");
+        return;
+    }
+
+    if (resp_hdr.status == STATUS_ERR_QUEUE_FULL) {
+        printf("[Client] Error: Job queue is full (maximum 1024 entries reached). Submission rejected.\n");
+    } else if (resp_hdr.status != STATUS_OK || !payload) {
+        JobSubmitRespPayload *resp = (JobSubmitRespPayload *)payload;
+        printf("[Client] Error: Job submission rejected (%s).\n", (resp && resp->message[0]) ? resp->message : "unknown error");
+    } else {
+        JobSubmitRespPayload *resp = (JobSubmitRespPayload *)payload;
+        int jid = (int)ntohl(resp->job_id);
+        if (jid <= 0) jid = resp->job_id;
+
+        if (resp->is_waiting) {
+            printf("[Client] Job submitted (WAITING on dependencies).\n");
+            printf("[Client] Job ID assigned: %d\n", jid);
+        } else if (resp->is_cron) {
+            printf("[Client] Cron template registered. Template ID: %d\n", jid);
+        } else {
+            printf("[Client] Job submitted.\n");
+            printf("[Client] Job ID assigned: %d\n", jid);
+        }
+    }
+
+    if (payload) free(payload);
+}
+
+/* Section 3: status command */
+static void handle_status_cmd(int sock_fd, const char *cmd_line) {
+    char copy[256];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *saveptr = NULL;
+    strtok_r(copy, " \t", &saveptr); /* "status" */
+    char *arg = strtok_r(NULL, " \t", &saveptr);
+    if (!arg) {
+        printf("[Client] Usage: status <job_id>\n");
+        return;
+    }
+
+    int job_id = atoi(arg);
+    if (job_id <= 0) {
+        printf("[Client] Error: Invalid job ID '%s'. Must be positive integer.\n", arg);
+        return;
+    }
+
+    JobStatusReqPayload req;
+    memset(&req, 0, sizeof(req));
+    req.job_id = htonl(job_id);
+
+    if (send_msg(sock_fd, MSG_JOB_STATUS_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send status request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_JOB_STATUS_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving status response.\n");
+        return;
+    }
+
+    if (resp_hdr.status == STATUS_ERR_NOT_FOUND || !payload) {
+        printf("[Job %d] Not found.\n", job_id);
+    } else if (resp_hdr.status != STATUS_OK) {
+        printf("[Job %d] Status query failed (error code %d).\n", job_id, resp_hdr.status);
+    } else {
+        JobStatusRespPayload *resp = (JobStatusRespPayload *)payload;
+        int jid = (int)ntohl(resp->job_id);
+        if (jid <= 0) jid = job_id;
+        JobState st = (JobState)ntohl(resp->state);
+        int wid = (int)ntohl(resp->assigned_worker_id);
+
+        printf("[Job %d] Status: %s\n", jid, job_state_str(st));
+        if (resp->user[0] != '\0') {
+            printf("[Job %d] User: %s\n", jid, resp->user);
+        }
+        if (wid > 0) {
+            printf("[Job %d] Assigned to: Worker %d\n", jid, wid);
+        } else {
+            printf("[Job %d] Assigned to: None\n", jid);
+        }
+
+        if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {
+            if (resp->diagnosis[0] != '\0') {
+                printf("[Job %d] Diagnosis: %s\n", jid, resp->diagnosis);
+            }
+        }
+    }
+
+    if (payload) free(payload);
+}
+
 /* Stdin buffer for non-blocking line reading */
 static char g_stdin_buf[2048];
 static size_t g_stdin_len = 0;
@@ -131,7 +427,6 @@ static int read_from_stdin_fd(char *line_out, size_t max_len) {
     ssize_t n = read(STDIN_FILENO, g_stdin_buf + g_stdin_len, sizeof(g_stdin_buf) - 1 - g_stdin_len);
     if (n <= 0) {
         if (n == 0 && g_stdin_len > 0) {
-            /* Trailing line without newline at EOF */
             size_t copy_len = (g_stdin_len < max_len - 1) ? g_stdin_len : max_len - 1;
             memcpy(line_out, g_stdin_buf, copy_len);
             line_out[copy_len] = '\0';
@@ -252,8 +547,14 @@ int main(int argc, char *argv[]) {
                 printf("  crons               List recurring cron templates\n");
                 printf("  cancel-cron <id>    Cancel a cron template\n");
                 printf("  exit / quit         Exit client\n");
+            } else if (strcmp(line, "nodes") == 0) {
+                handle_nodes_cmd(sock_fd);
+            } else if (strncmp(line, "submit", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                handle_submit_cmd(sock_fd, username, line);
+            } else if (strncmp(line, "status", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                handle_status_cmd(sock_fd, line);
             } else if (line[0] != '\0') {
-                printf("[Client] Command received: '%s'\n", line);
+                printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
             }
             printf("client> ");
             fflush(stdout);
@@ -326,8 +627,14 @@ int main(int argc, char *argv[]) {
                     printf("  crons               List recurring cron templates\n");
                     printf("  cancel-cron <id>    Cancel a cron template\n");
                     printf("  exit / quit         Exit client\n");
+                } else if (strcmp(line, "nodes") == 0) {
+                    handle_nodes_cmd(sock_fd);
+                } else if (strncmp(line, "submit", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                    handle_submit_cmd(sock_fd, username, line);
+                } else if (strncmp(line, "status", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                    handle_status_cmd(sock_fd, line);
                 } else if (line[0] != '\0') {
-                    printf("[Client] Command received: '%s'\n", line);
+                    printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
                 }
 
                 printf("client> ");

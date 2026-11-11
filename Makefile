@@ -27,6 +27,8 @@ test: client scheduler $(COMMON_OBJS)
 	./tests/test_member_a_day3
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
+	python3 tests/test_client_commands.py
+	python3 tests/test_end_to_end_day3.py
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
