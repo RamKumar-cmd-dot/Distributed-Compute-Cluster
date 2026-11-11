@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <sys/time.h>
 
 typedef struct {
     SchedulerContext *ctx;
@@ -20,6 +21,7 @@ typedef struct {
 
 static void *connection_handler_thread(void *arg);
 static void *listener_thread_fn(void *arg);
+static void *scheduler_engine_thread_fn(void *arg);
 
 bool scheduler_validate_username(const char *name) {
     if (!name) return false;
@@ -52,6 +54,7 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     pthread_mutex_init(&ctx->workers_lock, NULL);
     pthread_mutex_init(&ctx->clients_lock, NULL);
     pthread_mutex_init(&ctx->queue_lock, NULL);
+    pthread_cond_init(&ctx->schedule_cond, NULL);
 
     return 0;
 }
@@ -67,11 +70,22 @@ int scheduler_start(SchedulerContext *ctx) {
     }
 
     ctx->running = true;
+
+    /* Start listener thread */
     if (pthread_create(&ctx->listener_thread, NULL, listener_thread_fn, ctx) != 0) {
         log_line("SCHEDULER", "Error: Failed to spawn listener thread.");
         close(ctx->listen_fd);
         ctx->listen_fd = -1;
         ctx->running = false;
+        return -1;
+    }
+
+    /* Start scheduler engine thread */
+    if (pthread_create(&ctx->scheduler_thread, NULL, scheduler_engine_thread_fn, ctx) != 0) {
+        log_line("SCHEDULER", "Error: Failed to spawn scheduler engine thread.");
+        ctx->running = false;
+        close(ctx->listen_fd);
+        pthread_join(ctx->listener_thread, NULL);
         return -1;
     }
 
@@ -88,7 +102,13 @@ void scheduler_stop(SchedulerContext *ctx) {
         ctx->listen_fd = -1;
     }
 
+    /* Wake scheduler engine thread and join */
+    pthread_mutex_lock(&ctx->queue_lock);
+    pthread_cond_broadcast(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
+
     pthread_join(ctx->listener_thread, NULL);
+    pthread_join(ctx->scheduler_thread, NULL);
 
     /* Close all active client connections */
     pthread_mutex_lock(&ctx->clients_lock);
@@ -116,6 +136,14 @@ void scheduler_destroy(SchedulerContext *ctx) {
     pthread_mutex_destroy(&ctx->workers_lock);
     pthread_mutex_destroy(&ctx->clients_lock);
     pthread_mutex_destroy(&ctx->queue_lock);
+    pthread_cond_destroy(&ctx->schedule_cond);
+}
+
+void scheduler_trigger_scheduling(SchedulerContext *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->queue_lock);
+    pthread_cond_signal(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
 }
 
 int scheduler_add_client(SchedulerContext *ctx, int sock_fd, const char *username) {
@@ -190,7 +218,6 @@ int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRe
     w->id = id;
     w->state = WORKER_STATE_ALIVE;
 
-    /* Handle possible network byte order from worker */
     int cores = (int)ntohl(req->cores);
     if (cores <= 0 || cores > 1024) cores = req->cores;
     int ram_mb = (int)ntohl(req->ram_mb);
@@ -216,6 +243,7 @@ int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRe
              w->id, w->cores_total, w->ram_total_mb, w->gpu_total);
 
     pthread_mutex_unlock(&ctx->workers_lock);
+    scheduler_trigger_scheduling(ctx);
     return id;
 }
 
@@ -233,6 +261,7 @@ void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
         }
     }
     pthread_mutex_unlock(&ctx->workers_lock);
+    scheduler_trigger_scheduling(ctx);
 }
 
 WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id) {
@@ -244,6 +273,318 @@ WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id) {
     return NULL;
 }
 
+JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id) {
+    for (int i = 0; i < ctx->queue_count; i++) {
+        if (ctx->queue[i].id == job_id) {
+            return &ctx->queue[i];
+        }
+    }
+    return NULL;
+}
+
+int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, const char *user, JobSubmitRespPayload *resp_out) {
+    pthread_mutex_lock(&ctx->queue_lock);
+
+    /* Enforce bounded job queue (fixed capacity 1024) */
+    if (ctx->queue_count >= MAX_JOB_QUEUE) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (resp_out) {
+            resp_out->job_id = htonl(-1);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "QUEUE_FULL");
+        }
+        return STATUS_ERR_QUEUE_FULL;
+    }
+
+    int id = ctx->next_job_id++;
+    int slot = ctx->queue_count++;
+    JobInfo *j = &ctx->queue[slot];
+    memset(j, 0, sizeof(*j));
+
+    j->id = id;
+    snprintf(j->user, sizeof(j->user), "%s", user);
+    snprintf(j->binary_path, sizeof(j->binary_path), "%s", req->binary_path);
+    snprintf(j->binary_hash, sizeof(j->binary_hash), "%s", req->binary_hash);
+
+    int cores = (int)ntohl(req->cores);
+    if (cores <= 0) cores = req->cores;
+    int ram = (int)ntohl(req->ram_mb);
+    if (ram <= 0) ram = req->ram_mb;
+    int time_sec = (int)ntohl(req->time_sec);
+    if (time_sec <= 0) time_sec = req->time_sec;
+    int prio = (int)ntohl(req->prio);
+    if (prio < 1 || prio > 3) prio = (req->prio >= 1 && req->prio <= 3) ? req->prio : 2;
+    int gpu = (int)ntohl(req->gpu);
+    if (gpu < 0) gpu = (req->gpu >= 0) ? req->gpu : 0;
+
+    j->cores_req = cores;
+    j->ram_req_mb = ram;
+    j->time_limit_sec = time_sec;
+    j->prio = prio;
+    j->effective_prio = prio;
+    j->gpu_req = gpu;
+    j->is_preemptible = req->is_preemptible;
+    j->group_id = req->group_id;
+    j->state = JOB_STATE_QUEUED;
+    j->assigned_worker_id = 0;
+    j->attempts = 0;
+    j->submit_time = time(NULL);
+    j->queued_time = time(NULL);
+
+    log_line("SCHEDULER", "Job %d SUBMITTED by %s", j->id, j->user);
+
+    if (resp_out) {
+        resp_out->job_id = htonl(j->id);
+        resp_out->is_cron = false;
+        resp_out->is_waiting = false;
+        snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted.", j->id);
+    }
+
+    pthread_cond_signal(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
+
+    return STATUS_OK;
+}
+
+int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPayload *resp_out) {
+    if (!resp_out) return -1;
+    memset(resp_out, 0, sizeof(*resp_out));
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    JobInfo *found = scheduler_find_job(ctx, job_id);
+    if (!found) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        return STATUS_ERR_NOT_FOUND;
+    }
+
+    resp_out->job_id = htonl(found->id);
+    resp_out->state = htonl(found->state);
+    resp_out->assigned_worker_id = htonl(found->assigned_worker_id);
+    snprintf(resp_out->user, sizeof(resp_out->user), "%s", found->user);
+    resp_out->cores_req = htonl(found->cores_req);
+    resp_out->ram_req_mb = htonl(found->ram_req_mb);
+    resp_out->time_limit_sec = htonl(found->time_limit_sec);
+    resp_out->prio = htonl(found->prio);
+    resp_out->effective_prio = htonl(found->effective_prio);
+    resp_out->gpu_req = htonl(found->gpu_req);
+    resp_out->attempts = htonl(found->attempts);
+    resp_out->current_ram_mb = htonl(found->peak_ram_mb);
+    resp_out->peak_ram_mb = htonl(found->peak_ram_mb);
+    resp_out->exit_code = htonl(found->exit_code);
+    snprintf(resp_out->diagnosis, sizeof(resp_out->diagnosis), "%s", found->diagnosis);
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+    return STATUS_OK;
+}
+
+void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update) {
+    pthread_mutex_lock(&ctx->workers_lock);
+    pthread_mutex_lock(&ctx->queue_lock);
+
+    int job_id = ntohl(update->job_id);
+    if (job_id <= 0) job_id = update->job_id;
+
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+
+    if (job && w) {
+        w->cores_free += job->cores_req;
+        if (w->cores_free > w->cores_total) w->cores_free = w->cores_total;
+        w->ram_free_mb += job->ram_req_mb;
+        if (w->ram_free_mb > w->ram_total_mb) w->ram_free_mb = w->ram_total_mb;
+        w->gpu_free += job->gpu_req;
+        if (w->gpu_free > w->gpu_total) w->gpu_free = w->gpu_total;
+        if (w->running_jobs > 0) w->running_jobs--;
+
+        job->state = update->state;
+        job->exit_code = ntohl(update->exit_code);
+        job->term_signal = ntohl(update->term_signal);
+        job->peak_ram_mb = ntohl(update->peak_ram_mb);
+        snprintf(job->diagnosis, sizeof(job->diagnosis), "%s", update->diagnosis);
+        job->end_time = time(NULL);
+
+        char evt[512];
+        if (job->state == JOB_STATE_COMPLETED) {
+            log_line("SCHEDULER", "Job %d COMPLETED successfully.", job->id);
+            snprintf(evt, sizeof(evt), "[Event] Job %d COMPLETED successfully.", job->id);
+        } else {
+            log_line("SCHEDULER", "Job %d FAILED: %s", job->id, job->diagnosis[0] ? job->diagnosis : "exit non-zero");
+            snprintf(evt, sizeof(evt), "[Event] Job %d FAILED. Reason: %s", job->id, job->diagnosis[0] ? job->diagnosis : "failed");
+        }
+        scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+    }
+
+    pthread_cond_signal(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
+    pthread_mutex_unlock(&ctx->workers_lock);
+}
+
+/* Scheduling Pass (Section 4B & Section 18) */
+static void run_scheduling_pass(SchedulerContext *ctx) {
+    pthread_mutex_lock(&ctx->workers_lock);
+    pthread_mutex_lock(&ctx->queue_lock);
+
+    time_t now = time(NULL);
+
+    /* 1. Aging (PRIORITY mode): every 10s waiting improves priority by 1, min 1 */
+    if (ctx->algo == SCHED_ALGO_PRIORITY) {
+        for (int i = 0; i < ctx->queue_count; i++) {
+            if (ctx->queue[i].state == JOB_STATE_QUEUED) {
+                time_t waited = now - ctx->queue[i].queued_time;
+                int bonus = (int)(waited / AGING_INTERVAL_SEC);
+                int eff = ctx->queue[i].prio - bonus;
+                if (eff < 1) eff = 1;
+                ctx->queue[i].effective_prio = eff;
+            }
+        }
+    }
+
+    /* 2. Collect & Order QUEUED jobs */
+    int queued_indices[MAX_JOB_QUEUE];
+    int num_queued = 0;
+    for (int i = 0; i < ctx->queue_count; i++) {
+        if (ctx->queue[i].state == JOB_STATE_QUEUED) {
+            queued_indices[num_queued++] = i;
+        }
+    }
+
+    if (num_queued == 0) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
+        return;
+    }
+
+    /* Sort queued indices */
+    for (int i = 0; i < num_queued - 1; i++) {
+        for (int j = i + 1; j < num_queued; j++) {
+            JobInfo *j1 = &ctx->queue[queued_indices[i]];
+            JobInfo *j2 = &ctx->queue[queued_indices[j]];
+            bool swap = false;
+            if (ctx->algo == SCHED_ALGO_FIFO) {
+                if (j2->submit_time < j1->submit_time) {
+                    swap = true;
+                }
+            } else {
+                /* PRIORITY: effective_prio (1 is highest), ties broken by submit_time (older first) */
+                if (j2->effective_prio < j1->effective_prio) {
+                    swap = true;
+                } else if (j2->effective_prio == j1->effective_prio && j2->submit_time < j1->submit_time) {
+                    swap = true;
+                }
+            }
+            if (swap) {
+                int tmp = queued_indices[i];
+                queued_indices[i] = queued_indices[j];
+                queued_indices[j] = tmp;
+            }
+        }
+    }
+
+    /* 3. Match and Choose workers for each queued job */
+    for (int i = 0; i < num_queued; i++) {
+        JobInfo *job = &ctx->queue[queued_indices[i]];
+
+        WorkerInfo *best = NULL;
+        for (int w = 0; w < ctx->num_workers; w++) {
+            WorkerInfo *wi = &ctx->workers[w];
+            if (wi->state != WORKER_STATE_ALIVE) continue;
+            if (wi->cores_free < job->cores_req) continue;
+            if (wi->ram_free_mb < job->ram_req_mb) continue;
+            if (wi->gpu_free < job->gpu_req) continue;
+
+            if (!best) {
+                best = wi;
+                continue;
+            }
+
+            /* Tiebreaker order:
+             * (a) Idle (0 running jobs) over busy
+             * (b) Lowest CPU load
+             * (c) Fewest running jobs
+             */
+            bool wi_idle = (wi->running_jobs == 0);
+            bool best_idle = (best->running_jobs == 0);
+            if (wi_idle && !best_idle) {
+                best = wi;
+            } else if (!wi_idle && best_idle) {
+                /* keep best */
+            } else {
+                if (wi->cpu_load < best->cpu_load) {
+                    best = wi;
+                } else if (wi->cpu_load == best->cpu_load) {
+                    if (wi->running_jobs < best->running_jobs) {
+                        best = wi;
+                    }
+                }
+            }
+        }
+
+        if (best) {
+            /* Start job on chosen worker */
+            best->cores_free -= job->cores_req;
+            best->ram_free_mb -= job->ram_req_mb;
+            best->gpu_free -= job->gpu_req;
+            best->running_jobs++;
+
+            job->state = JOB_STATE_RUNNING;
+            job->assigned_worker_id = best->id;
+            job->start_time = now;
+
+            JobDispatchPayload dp;
+            memset(&dp, 0, sizeof(dp));
+            dp.job_id = htonl(job->id);
+            strncpy(dp.binary_name, job->binary_path, sizeof(dp.binary_name) - 1);
+            dp.cores = htonl(job->cores_req);
+            dp.ram_mb = htonl(job->ram_req_mb);
+            dp.time_sec = htonl(job->time_limit_sec);
+            dp.is_cached = false;
+            dp.is_path_command = (strchr(job->binary_path, '/') == NULL);
+
+            send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+
+            log_line("SCHEDULER", "Job %d RUNNING on Worker %d", job->id, best->id);
+
+            char evt[128];
+            snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING on Worker %d.", job->id, best->id);
+            scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+        } else {
+            /* No worker qualified for this job */
+            if (ctx->algo == SCHED_ALGO_FIFO) {
+                /* Under FIFO, the pass stops here: head-of-line blocking */
+                break;
+            } else {
+                /* Under PRIORITY, move on to the next job */
+                continue;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+    pthread_mutex_unlock(&ctx->workers_lock);
+}
+
+static void *scheduler_engine_thread_fn(void *arg) {
+    SchedulerContext *ctx = (SchedulerContext *)arg;
+
+    while (ctx->running) {
+        pthread_mutex_lock(&ctx->queue_lock);
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        struct timespec timeout;
+        timeout.tv_sec = now.tv_sec + 1; /* periodic tick at least once per second */
+        timeout.tv_nsec = now.tv_usec * 1000;
+
+        pthread_cond_timedwait(&ctx->schedule_cond, &ctx->queue_lock, &timeout);
+        pthread_mutex_unlock(&ctx->queue_lock);
+
+        if (!ctx->running) break;
+        run_scheduling_pass(ctx);
+    }
+
+    return NULL;
+}
+
 static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock_fd) {
     MsgHeader hdr;
     void *payload = NULL;
@@ -251,7 +592,6 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
     while (ctx->running) {
         int res = recv_msg(sock_fd, &hdr, &payload);
         if (res <= 0) {
-            /* Connection dropped */
             break;
         }
 
@@ -271,6 +611,14 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                         }
                     }
                     pthread_mutex_unlock(&ctx->workers_lock);
+                    scheduler_trigger_scheduling(ctx);
+                }
+                break;
+            }
+            case MSG_WORKER_JOB_STATUS_UPDATE: {
+                if (payload && hdr.payload_len >= sizeof(JobStatusUpdatePayload)) {
+                    JobStatusUpdatePayload *upd = (JobStatusUpdatePayload *)payload;
+                    scheduler_handle_job_completion(ctx, worker_id, upd);
                 }
                 break;
             }
@@ -282,6 +630,7 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                     log_line("SCHEDULER", "Worker %d entered DRAINING state.", worker_id);
                 }
                 pthread_mutex_unlock(&ctx->workers_lock);
+                scheduler_trigger_scheduling(ctx);
                 break;
             }
             default:
@@ -310,7 +659,6 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
 
         switch (hdr.msg_type) {
             case MSG_NODES_REQ: {
-                /* Reply with list of workers */
                 pthread_mutex_lock(&ctx->workers_lock);
                 int count = ctx->num_workers;
                 size_t resp_size = sizeof(uint32_t) + (size_t)count * sizeof(NodeStatusItem);
@@ -338,8 +686,30 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                 pthread_mutex_unlock(&ctx->workers_lock);
                 break;
             }
+            case MSG_JOB_SUBMIT_REQ: {
+                if (payload && hdr.payload_len >= sizeof(JobSubmitReqPayload)) {
+                    JobSubmitReqPayload *sreq = (JobSubmitReqPayload *)payload;
+                    JobSubmitRespPayload sresp;
+                    memset(&sresp, 0, sizeof(sresp));
+                    int ret = scheduler_submit_job(ctx, sreq, username, &sresp);
+                    uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_QUEUE_FULL;
+                    send_msg(sock_fd, MSG_JOB_SUBMIT_RESP, status, &sresp, sizeof(sresp));
+                }
+                break;
+            }
+            case MSG_JOB_STATUS_REQ: {
+                if (payload && hdr.payload_len >= sizeof(JobStatusReqPayload)) {
+                    JobStatusReqPayload *jreq = (JobStatusReqPayload *)payload;
+                    int jid = ntohl(jreq->job_id);
+                    if (jid <= 0) jid = jreq->job_id;
+                    JobStatusRespPayload jresp;
+                    int ret = scheduler_get_job_status(ctx, jid, &jresp);
+                    uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_NOT_FOUND;
+                    send_msg(sock_fd, MSG_JOB_STATUS_RESP, status, &jresp, sizeof(jresp));
+                }
+                break;
+            }
             default:
-                /* Other commands (submit, status, logs) are handled in later milestones */
                 break;
         }
 
@@ -364,7 +734,6 @@ static void *connection_handler_thread(void *arg) {
     int client_port = args->client_port;
     free(args);
 
-    /* Wait for the first message to identify whether client or worker */
     MsgHeader hdr;
     void *payload = NULL;
     int res = recv_msg(sock_fd, &hdr, &payload);
@@ -390,7 +759,6 @@ static void *connection_handler_thread(void *arg) {
         resp.worker_id = htonl(worker_id);
         send_msg(sock_fd, MSG_WORKER_REGISTER_RESP, STATUS_OK, &resp, sizeof(resp));
 
-        /* Proceed to worker session loop */
         handle_worker_session(ctx, worker_id, sock_fd);
 
     } else if (hdr.msg_type == MSG_CLIENT_LOGIN_REQ && hdr.payload_len >= sizeof(LoginReqPayload)) {
@@ -418,7 +786,6 @@ static void *connection_handler_thread(void *arg) {
         snprintf(lresp.message, sizeof(lresp.message), "Welcome %s", username);
         send_msg(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_OK, &lresp, sizeof(lresp));
 
-        /* Proceed to client session loop */
         handle_client_session(ctx, username, sock_fd);
 
     } else {

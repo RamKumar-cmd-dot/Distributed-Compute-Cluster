@@ -20,6 +20,7 @@ typedef struct {
     volatile bool running;
     int listen_fd;
     pthread_t listener_thread;
+    pthread_t scheduler_thread;
 
     /* Worker management */
     pthread_mutex_t workers_lock;
@@ -34,6 +35,7 @@ typedef struct {
 
     /* Job Queue (Bounded 1024) */
     pthread_mutex_t queue_lock;
+    pthread_cond_t schedule_cond;
     JobInfo queue[MAX_JOB_QUEUE];
     int queue_count;
     int next_job_id;
@@ -44,6 +46,13 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
 int scheduler_start(SchedulerContext *ctx);
 void scheduler_stop(SchedulerContext *ctx);
 void scheduler_destroy(SchedulerContext *ctx);
+
+/* Job Queue & Scheduling API */
+int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, const char *user, JobSubmitRespPayload *resp_out);
+int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPayload *resp_out);
+void scheduler_trigger_scheduling(SchedulerContext *ctx);
+JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id);
+void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update);
 
 /* Client management */
 bool scheduler_validate_username(const char *name);
