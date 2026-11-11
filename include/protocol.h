@@ -137,6 +137,33 @@ typedef struct {
     char message[128];
 } __attribute__((packed)) JobSubmitRespPayload;
 
+/* Job Status Query */
+typedef struct {
+    int job_id;
+} __attribute__((packed)) JobStatusReqPayload;
+
+typedef struct {
+    int job_id;
+    int state;                  /* JobState */
+    int assigned_worker_id;
+    char user[MAX_USERNAME_LEN];
+    int cores_req;
+    int ram_req_mb;
+    int time_limit_sec;
+    int prio;
+    int effective_prio;
+    int gpu_req;
+    int attempts;
+    uint32_t current_ram_mb;
+    uint32_t peak_ram_mb;
+    uint64_t page_faults;
+    double cpu_time_sec;
+    int exit_code;
+    char diagnosis[MAX_DIAGNOSIS_LEN];
+    int latest_checkpoint_num;
+    uint32_t latest_checkpoint_size;
+} __attribute__((packed)) JobStatusRespPayload;
+
 /* Job Dispatch (Scheduler -> Worker) */
 typedef struct {
     int job_id;
