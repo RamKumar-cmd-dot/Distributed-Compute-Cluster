@@ -1,0 +1,208 @@
+#include "job_runner.h"
+#include "sandbox.h"
+#include "socket_helper.h"
+#include "log.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <arpa/inet.h>
+#include <libgen.h>
+
+void job_manager_init(JobManager *jm) {
+    memset(jm, 0, sizeof(*jm));
+}
+
+int job_manager_active_count(JobManager *jm) {
+    int count = 0;
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        if (jm->jobs[i].is_running) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch) {
+    int slot = -1;
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        if (!jm->jobs[i].is_running) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        log_line(ctx->id > 0 ? "WORKER" : "WORKER", "Error: Worker job capacity full (%d jobs)", MAX_ACTIVE_WORKER_JOBS);
+        return -1;
+    }
+
+    int job_id = ntohl(dispatch->job_id);
+    if (job_id <= 0) job_id = dispatch->job_id;
+
+    int cores = ntohl(dispatch->cores);
+    if (cores <= 0) cores = dispatch->cores;
+
+    int ram_mb = ntohl(dispatch->ram_mb);
+    if (ram_mb <= 0) ram_mb = dispatch->ram_mb;
+
+    int time_sec = ntohl(dispatch->time_sec);
+    if (time_sec <= 0) time_sec = dispatch->time_sec;
+
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+    log_line(tag, "Job %d ASSIGNED, forking...", job_id);
+
+    char bin_path[MAX_PATH_LEN];
+    strncpy(bin_path, dispatch->binary_name, sizeof(bin_path) - 1);
+    bin_path[sizeof(bin_path) - 1] = '\0';
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        log_line(tag, "Error: fork() failed for Job %d: %s", job_id, strerror(errno));
+        return -1;
+    }
+
+    if (pid == 0) {
+        /* Child process */
+        /* Setup the 5 sandbox steps and output redirection to output.log */
+        if (setup_child_sandbox(job_id, bin_path, dispatch->is_path_command, time_sec, ram_mb) < 0) {
+            _exit(1);
+        }
+
+        /* Determine executable path and arguments */
+        char path_buf[512];
+        strncpy(path_buf, bin_path, sizeof(path_buf) - 1);
+        path_buf[sizeof(path_buf) - 1] = '\0';
+
+        char *args[32];
+        int arg_idx = 0;
+        char *token = strtok(path_buf, " \t");
+        while (token && arg_idx < 30) {
+            args[arg_idx++] = token;
+            token = strtok(NULL, " \t");
+        }
+        args[arg_idx] = NULL;
+
+        if (arg_idx == 0) {
+            _exit(127);
+        }
+
+        char *exec_cmd = args[0];
+        if (!dispatch->is_path_command) {
+            char name_copy[512];
+            strncpy(name_copy, exec_cmd, sizeof(name_copy) - 1);
+            char *bname = basename(name_copy);
+            char local_exec[512];
+            snprintf(local_exec, sizeof(local_exec), "./%s", bname);
+
+            /* If local copied binary exists and is executable, run it */
+            if (access(local_exec, X_OK) == 0) {
+                exec_cmd = local_exec;
+                args[0] = local_exec;
+            }
+        }
+
+        execvp(exec_cmd, args);
+        /* If execvp fails, exit with 127 as per spec */
+        _exit(127);
+    }
+
+    /* Parent process */
+    ActiveJob *aj = &jm->jobs[slot];
+    memset(aj, 0, sizeof(*aj));
+    aj->job_id = job_id;
+    aj->pid = pid;
+    strncpy(aj->binary_name, dispatch->binary_name, sizeof(aj->binary_name) - 1);
+    aj->is_path_command = dispatch->is_path_command;
+    aj->cores = cores;
+    aj->ram_mb = ram_mb;
+    aj->time_limit_sec = time_sec;
+    aj->start_time = time(NULL);
+    aj->is_running = true;
+    aj->killed_by_watchdog = false;
+    jm->count++;
+
+    return 0;
+}
+
+void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
+    time_t now = time(NULL);
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (!aj->is_running) continue;
+
+        /* Wall-clock deadline enforcement (Section 5A) */
+        if (aj->time_limit_sec > 0 && (now - aj->start_time >= aj->time_limit_sec) && !aj->killed_by_watchdog) {
+            log_line(tag, "Job %d wall-clock timeout exceeded (%ds limit). Sending SIGKILL...",
+                     aj->job_id, aj->time_limit_sec);
+            aj->killed_by_watchdog = true;
+            kill(aj->pid, SIGKILL);
+        }
+
+        /* Non-blocking reap */
+        int status = 0;
+        pid_t res = waitpid(aj->pid, &status, WNOHANG);
+        if (res == aj->pid) {
+            /* Child terminated */
+            JobStatusUpdatePayload upd;
+            memset(&upd, 0, sizeof(upd));
+            upd.job_id = htonl(aj->job_id);
+
+            int exit_code = 0;
+            int term_signal = 0;
+            JobState state = JOB_STATE_COMPLETED;
+
+            if (aj->killed_by_watchdog) {
+                state = JOB_STATE_FAILED;
+                term_signal = SIGKILL;
+                snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
+                         aj->time_limit_sec);
+            } else if (WIFEXITED(status)) {
+                exit_code = WEXITSTATUS(status);
+                upd.exit_code = htonl(exit_code);
+                if (exit_code == 0) {
+                    state = JOB_STATE_COMPLETED;
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited successfully");
+                } else {
+                    state = JOB_STATE_FAILED;
+                    if (exit_code == 127) {
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code 127 (command not found)");
+                    } else {
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code %d", exit_code);
+                    }
+                }
+            } else if (WIFSIGNALED(status)) {
+                term_signal = WTERMSIG(status);
+                upd.term_signal = htonl(term_signal);
+                state = JOB_STATE_FAILED;
+                exit_code = 128 + term_signal;
+                upd.exit_code = htonl(exit_code);
+
+                if (term_signal == SIGSEGV) {
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 11 (SIGSEGV - Segmentation Fault)");
+                } else if (term_signal == SIGFPE) {
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 8 (SIGFPE - Floating Point Exception)");
+                } else if (term_signal == SIGXCPU) {
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded");
+                } else {
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal %d", term_signal);
+                }
+            }
+
+            upd.state = (JobState)state;
+            send_msg(ctx->sock_fd, MSG_WORKER_JOB_STATUS_UPDATE, STATUS_OK, &upd, sizeof(upd));
+
+            log_line(tag, "Job %d finished (%s). Diagnosis: %s",
+                     aj->job_id, job_state_str(state), upd.diagnosis);
+
+            aj->is_running = false;
+            jm->count--;
+        }
+    }
+}
