@@ -1,6 +1,7 @@
 #include "worker.h"
 #include "socket_helper.h"
 #include "log.h"
+#include "job_runner.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,8 +10,10 @@
 #include <poll.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <sys/wait.h>
 
 static WorkerContext g_ctx;
+static JobManager g_job_mgr;
 
 static void sigint_handler(int sig) {
     (void)sig;
@@ -98,17 +101,25 @@ static void run_worker_loop(WorkerContext *ctx) {
 
     struct pollfd pfd[2];
     time_t last_heartbeat = time(NULL);
+    bool drain_notified = false;
 
     while (ctx->running) {
         if (ctx->draining) {
-            log_line(tag, "Draining initiated locally.");
-            send_msg(ctx->sock_fd, MSG_WORKER_DRAIN_NOTIFY, STATUS_OK, NULL, 0);
-            /* In Milestone 1, there are 0 active jobs */
-            log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
-            close(ctx->sock_fd);
-            ctx->sock_fd = -1;
-            exit(0);
+            if (!drain_notified) {
+                log_line(tag, "Draining initiated locally.");
+                send_msg(ctx->sock_fd, MSG_WORKER_DRAIN_NOTIFY, STATUS_OK, NULL, 0);
+                drain_notified = true;
+            }
+            if (job_manager_active_count(&g_job_mgr) == 0) {
+                log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
+                close(ctx->sock_fd);
+                ctx->sock_fd = -1;
+                exit(0);
+            }
         }
+
+        /* Check running job timeouts and reap finished processes */
+        job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
 
         pfd[0].fd = ctx->sock_fd;
         pfd[0].events = POLLIN;
@@ -118,7 +129,7 @@ static void run_worker_loop(WorkerContext *ctx) {
         pfd[1].events = POLLIN;
         pfd[1].revents = 0;
 
-        int poll_res = poll(pfd, 2, 500); /* 500 ms tick */
+        int poll_res = poll(pfd, 2, 100); /* 100 ms tick for fast event handling */
         if (poll_res < 0) {
             if (errno == EINTR) continue;
             break;
@@ -128,7 +139,6 @@ static void run_worker_loop(WorkerContext *ctx) {
         if (pfd[1].revents & POLLIN) {
             char line[128];
             if (fgets(line, sizeof(line), stdin)) {
-                /* Remove trailing whitespace */
                 line[strcspn(line, "\r\n")] = 0;
                 if (strcmp(line, "drain") == 0) {
                     ctx->draining = true;
@@ -148,12 +158,29 @@ static void run_worker_loop(WorkerContext *ctx) {
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
                 ctx->registered = false;
+
+                /* Kill any running child jobs on connection drop as per spec */
+                for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+                    if (g_job_mgr.jobs[i].is_running) {
+                        kill(g_job_mgr.jobs[i].pid, SIGKILL);
+                        waitpid(g_job_mgr.jobs[i].pid, NULL, 0);
+                        g_job_mgr.jobs[i].is_running = false;
+                    }
+                }
+                g_job_mgr.count = 0;
                 break; /* Break out to reconnect */
             }
 
-            /* Future milestone message handling */
+            if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
+                hdr.payload_len >= sizeof(JobDispatchPayload)) {
+                job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload);
+            }
+
             if (payload) free(payload);
         }
+
+        /* Check again after socket events */
+        job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
 
         /* Send heartbeat every 2 seconds */
         time_t now = time(NULL);
@@ -162,7 +189,7 @@ static void run_worker_loop(WorkerContext *ctx) {
             memset(&hb, 0, sizeof(hb));
             hb.worker_id = htonl(ctx->id);
             hb.cpu_load = 0;
-            hb.running_jobs_count = 0;
+            hb.running_jobs_count = htonl(job_manager_active_count(&g_job_mgr));
 
             if (send_msg(ctx->sock_fd, MSG_WORKER_HEARTBEAT, STATUS_OK, &hb, sizeof(hb)) < 0) {
                 log_line(tag, "Failed to send heartbeat. Connection lost.");
@@ -178,6 +205,7 @@ static void run_worker_loop(WorkerContext *ctx) {
 
 int main(int argc, char *argv[]) {
     memset(&g_ctx, 0, sizeof(g_ctx));
+    job_manager_init(&g_job_mgr);
     g_ctx.discovery_port = DEFAULT_DISCOVERY_PORT;
     g_ctx.running = true;
 

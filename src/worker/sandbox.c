@@ -82,10 +82,16 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
     if (is_root) {
         pw = getpwnam("nobody");
         if (pw) {
-            chown(job_dir, pw->pw_uid, pw->pw_gid);
-            chown("output.log", pw->pw_uid, pw->pw_gid);
+            if (chown(job_dir, pw->pw_uid, pw->pw_gid) < 0) {
+                /* continue */
+            }
+            if (chown("output.log", pw->pw_uid, pw->pw_gid) < 0) {
+                /* continue */
+            }
             if (target_bin_path[0] != '\0') {
-                chown(target_bin_path, pw->pw_uid, pw->pw_gid);
+                if (chown(target_bin_path, pw->pw_uid, pw->pw_gid) < 0) {
+                    /* continue */
+                }
             }
         }
     }

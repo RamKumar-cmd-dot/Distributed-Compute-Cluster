@@ -115,7 +115,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     memset(aj, 0, sizeof(*aj));
     aj->job_id = job_id;
     aj->pid = pid;
-    strncpy(aj->binary_name, dispatch->binary_name, sizeof(aj->binary_name) - 1);
+    snprintf(aj->binary_name, sizeof(aj->binary_name), "%s", dispatch->binary_name);
     aj->is_path_command = dispatch->is_path_command;
     aj->cores = cores;
     aj->ram_mb = ram_mb;

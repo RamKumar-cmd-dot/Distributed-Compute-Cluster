@@ -8,7 +8,7 @@ COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 SCHEDULER_SRCS = src/scheduler/main.c src/scheduler/scheduler.c
 SCHEDULER_OBJS = $(SCHEDULER_SRCS:.c=.o)
 
-WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c
+WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
@@ -18,13 +18,15 @@ TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak t
 
 all: $(ALL_TARGETS) tests
 
-test: client scheduler $(COMMON_OBJS)
+test: client scheduler worker tests $(COMMON_OBJS)
 	$(CC) $(CFLAGS) tests/test_member_c_day1.c src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_c_day1 $(LDFLAGS)
 	./tests/test_member_c_day1
 	$(CC) $(CFLAGS) tests/test_member_a_day2.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day2 $(LDFLAGS)
 	./tests/test_member_a_day2
 	$(CC) $(CFLAGS) tests/test_member_a_day3.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day3 $(LDFLAGS)
 	./tests/test_member_a_day3
+	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
+	./tests/test_worker_sandbox
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
 	python3 tests/test_client_commands.py
@@ -54,4 +56,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_worker_sandbox
