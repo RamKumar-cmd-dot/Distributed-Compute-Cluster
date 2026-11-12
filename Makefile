@@ -12,7 +12,7 @@ WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
-TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter
+TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter tests/stream_printer
 
 .PHONY: all tests clean test
 
@@ -27,6 +27,8 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	./tests/test_member_a_day3
 	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
 	./tests/test_worker_sandbox
+	$(CC) $(CFLAGS) tests/test_worker_output_tail.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_output_tail $(LDFLAGS)
+	./tests/test_worker_output_tail
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
 	python3 tests/test_client_commands.py
@@ -51,9 +53,9 @@ client: src/client/main.c $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 tests/%: tests/%.c
-	$(CC) -Wall -Wextra -O2 -g $< -o $@
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_worker_sandbox
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_worker_sandbox tests/test_worker_output_tail
