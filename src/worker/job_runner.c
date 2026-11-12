@@ -8,9 +8,51 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <arpa/inet.h>
 #include <libgen.h>
+#include <dirent.h>
+#include <time.h>
+
+static uint64_t get_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int remove_dir_recursive(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char subpath[1024];
+        snprintf(subpath, sizeof(subpath), "%s/%s", path, ent->d_name);
+        struct stat st;
+        if (lstat(subpath, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                remove_dir_recursive(subpath);
+            } else {
+                unlink(subpath);
+            }
+        }
+    }
+    closedir(d);
+    return rmdir(path);
+}
+
+int cleanup_job_directory(int job_id) {
+    char dir_path[512];
+    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
+    return remove_dir_recursive(dir_path);
+}
 
 void job_manager_init(JobManager *jm) {
     memset(jm, 0, sizeof(*jm));
@@ -24,6 +66,50 @@ int job_manager_active_count(JobManager *jm) {
         }
     }
     return count;
+}
+
+void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx) {
+    if (!ctx || ctx->sock_fd < 0) return;
+
+    char log_path[512];
+    snprintf(log_path, sizeof(log_path), "/tmp/osn_job_%d/output.log", aj->job_id);
+
+    int fd = open(log_path, O_RDONLY);
+    if (fd < 0) return;
+
+    if (lseek(fd, aj->log_offset, SEEK_SET) < 0) {
+        close(fd);
+        return;
+    }
+
+    char chunk[4096];
+    ssize_t n = 0;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        char packet[sizeof(JobOutputPayload) + sizeof(chunk)];
+        JobOutputPayload *out_p = (JobOutputPayload *)packet;
+        out_p->job_id = htonl(aj->job_id);
+        out_p->chunk_len = htonl((uint32_t)n);
+        memcpy(packet + sizeof(JobOutputPayload), chunk, (size_t)n);
+
+        send_msg(ctx->sock_fd, MSG_WORKER_JOB_OUTPUT, STATUS_OK, packet,
+                 (uint32_t)(sizeof(JobOutputPayload) + (size_t)n));
+        aj->log_offset += n;
+    }
+
+    close(fd);
+    aj->last_tail_ms = get_time_ms();
+}
+
+void job_manager_stream_output(JobManager *jm, WorkerContext *ctx) {
+    uint64_t now_ms = get_time_ms();
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (aj->is_running) {
+            if (now_ms - aj->last_tail_ms >= 500) {
+                job_manager_stream_output_for_job(aj, ctx);
+            }
+        }
+    }
 }
 
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch) {
@@ -67,12 +153,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
 
     if (pid == 0) {
         /* Child process */
-        /* Setup the 5 sandbox steps and output redirection to output.log */
-        if (setup_child_sandbox(job_id, bin_path, dispatch->is_path_command, time_sec, ram_mb) < 0) {
-            _exit(1);
-        }
-
-        /* Determine executable path and arguments */
+        /* Determine executable path and arguments first */
         char path_buf[512];
         strncpy(path_buf, bin_path, sizeof(path_buf) - 1);
         path_buf[sizeof(path_buf) - 1] = '\0';
@@ -91,6 +172,12 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         }
 
         char *exec_cmd = args[0];
+
+        /* Setup the 5 sandbox steps and output redirection to output.log */
+        if (setup_child_sandbox(job_id, exec_cmd, dispatch->is_path_command, time_sec, ram_mb) < 0) {
+            _exit(1);
+        }
+
         if (!dispatch->is_path_command) {
             char name_copy[512];
             strncpy(name_copy, exec_cmd, sizeof(name_copy) - 1);
@@ -123,6 +210,8 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->start_time = time(NULL);
     aj->is_running = true;
     aj->killed_by_watchdog = false;
+    aj->log_offset = 0;
+    aj->last_tail_ms = get_time_ms();
     jm->count++;
 
     return 0;
@@ -150,6 +239,9 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
         pid_t res = waitpid(aj->pid, &status, WNOHANG);
         if (res == aj->pid) {
             /* Child terminated */
+            /* Flush any remaining output from output.log before status report (Section 5B) */
+            job_manager_stream_output_for_job(aj, ctx);
+
             JobStatusUpdatePayload upd;
             memset(&upd, 0, sizeof(upd));
             upd.job_id = htonl(aj->job_id);
@@ -189,7 +281,8 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
                 } else if (term_signal == SIGFPE) {
                     snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 8 (SIGFPE - Floating Point Exception)");
                 } else if (term_signal == SIGXCPU) {
-                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded");
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
+                             aj->time_limit_sec);
                 } else {
                     snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal %d", term_signal);
                 }
@@ -200,6 +293,9 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
 
             log_line(tag, "Job %d finished (%s). Diagnosis: %s",
                      aj->job_id, job_state_str(state), upd.diagnosis);
+
+            /* Clean up /tmp/osn_job_<JobID> after final report is sent (Section 5A) */
+            cleanup_job_directory(aj->job_id);
 
             aj->is_running = false;
             jm->count--;

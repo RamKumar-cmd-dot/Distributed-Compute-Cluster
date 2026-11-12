@@ -20,6 +20,8 @@ typedef struct {
     time_t start_time;
     bool is_running;
     bool killed_by_watchdog;
+    off_t log_offset;          /* Current offset in output.log */
+    uint64_t last_tail_ms;     /* Timestamp (ms) when output was last read */
 } ActiveJob;
 
 typedef struct {
@@ -30,6 +32,9 @@ typedef struct {
 void job_manager_init(JobManager *jm);
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch);
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
+void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
+void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
 int job_manager_active_count(JobManager *jm);
+int cleanup_job_directory(int job_id);
 
 #endif /* OSN_WORKER_JOB_RUNNER_H */

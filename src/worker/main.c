@@ -18,6 +18,9 @@ static JobManager g_job_mgr;
 static void sigint_handler(int sig) {
     (void)sig;
     g_ctx.draining = true;
+    if (!g_ctx.registered) {
+        g_ctx.running = false;
+    }
 }
 
 static void print_usage(const char *prog_name) {
@@ -118,8 +121,9 @@ static void run_worker_loop(WorkerContext *ctx) {
             }
         }
 
-        /* Check running job timeouts and reap finished processes */
+        /* Check running job timeouts, reap finished processes, and stream new output */
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
+        job_manager_stream_output(&g_job_mgr, ctx);
 
         pfd[0].fd = ctx->sock_fd;
         pfd[0].events = POLLIN;
@@ -181,6 +185,7 @@ static void run_worker_loop(WorkerContext *ctx) {
 
         /* Check again after socket events */
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
+        job_manager_stream_output(&g_job_mgr, ctx);
 
         /* Send heartbeat every 2 seconds */
         time_t now = time(NULL);
