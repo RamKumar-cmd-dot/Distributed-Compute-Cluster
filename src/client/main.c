@@ -393,6 +393,96 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
     if (payload) free(payload);
 }
 
+/* Section 3 & 6: logs command */
+static void handle_logs_cmd(int sock_fd, const char *cmd_line) {
+    char copy[256];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *saveptr = NULL;
+    strtok_r(copy, " \t", &saveptr); /* "logs" */
+    char *arg1 = strtok_r(NULL, " \t", &saveptr);
+    if (!arg1) {
+        printf("[Client] Usage: logs <job_id> [-f]\n");
+        return;
+    }
+
+    int job_id = atoi(arg1);
+    if (job_id <= 0) {
+        printf("[Client] Error: Invalid job ID '%s'. Must be positive integer.\n", arg1);
+        return;
+    }
+
+    bool follow = false;
+    char *arg2 = strtok_r(NULL, " \t", &saveptr);
+    if (arg2 && strcmp(arg2, "-f") == 0) {
+        follow = true;
+    }
+
+    LogsReqPayload req;
+    memset(&req, 0, sizeof(req));
+    req.job_id = htonl(job_id);
+    req.follow = follow;
+
+    if (send_msg(sock_fd, MSG_LOGS_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send logs request.\n");
+        return;
+    }
+
+    while (1) {
+        MsgHeader hdr;
+        void *payload = NULL;
+        int res = recv_msg(sock_fd, &hdr, &payload);
+        if (res <= 0) {
+            fprintf(stderr, "[Client] Connection closed while receiving logs.\n");
+            break;
+        }
+
+        if (hdr.msg_type == MSG_EVENT_PUSH && payload != NULL) {
+            EventPushPayload *evt = (EventPushPayload *)payload;
+            if (strncmp(evt->event_text, "[Event]", 7) == 0) {
+                printf("%s\n", evt->event_text);
+            } else {
+                printf("[Event] %s\n", evt->event_text);
+            }
+            fflush(stdout);
+            free(payload);
+            continue;
+        }
+
+        if (hdr.status == STATUS_ERR_NOT_FOUND) {
+            printf("[Job %d] Logs not found.\n", job_id);
+            if (payload) free(payload);
+            break;
+        }
+
+        if (hdr.msg_type == MSG_LOGS_DATA && payload != NULL) {
+            if (hdr.payload_len >= sizeof(JobOutputPayload)) {
+                JobOutputPayload *out = (JobOutputPayload *)payload;
+                uint32_t chunk_len = ntohl(out->chunk_len);
+                int j = ntohl(out->job_id);
+                if (j == job_id && chunk_len > 0 && chunk_len <= hdr.payload_len - sizeof(JobOutputPayload)) {
+                    char *text = (char *)payload + sizeof(JobOutputPayload);
+                    fwrite(text, 1, chunk_len, stdout);
+                    fflush(stdout);
+                    free(payload);
+                    continue;
+                }
+            }
+            if (hdr.payload_len > 0) {
+                fwrite((char *)payload, 1, hdr.payload_len, stdout);
+                fflush(stdout);
+            }
+            free(payload);
+        } else if (hdr.msg_type == MSG_LOGS_EOF) {
+            if (payload) free(payload);
+            break;
+        } else {
+            if (payload) free(payload);
+        }
+    }
+}
+
 /* Stdin buffer for non-blocking line reading */
 static char g_stdin_buf[2048];
 static size_t g_stdin_len = 0;
@@ -553,6 +643,8 @@ int main(int argc, char *argv[]) {
                 handle_submit_cmd(sock_fd, username, line);
             } else if (strncmp(line, "status", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                 handle_status_cmd(sock_fd, line);
+            } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
+                handle_logs_cmd(sock_fd, line);
             } else if (line[0] != '\0') {
                 printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
             }
@@ -633,6 +725,8 @@ int main(int argc, char *argv[]) {
                     handle_submit_cmd(sock_fd, username, line);
                 } else if (strncmp(line, "status", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                     handle_status_cmd(sock_fd, line);
+                } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
+                    handle_logs_cmd(sock_fd, line);
                 } else if (line[0] != '\0') {
                     printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
                 }

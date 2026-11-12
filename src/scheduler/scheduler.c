@@ -752,6 +752,7 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                 scheduler_trigger_scheduling(ctx);
                 break;
             }
+
             default:
                 break;
         }
@@ -841,7 +842,9 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
 
                     if (!exists) {
                         send_msg(sock_fd, MSG_LOGS_DATA, STATUS_ERR_NOT_FOUND, NULL, 0);
+                        send_msg(sock_fd, MSG_LOGS_EOF, STATUS_ERR_NOT_FOUND, NULL, 0);
                     } else {
+                        log_line("SCHEDULER", "Client '%s' following Job %d logs", username, jid);
                         char *log_data = NULL;
                         uint32_t log_len = 0;
                         int g_ret = scheduler_get_job_output(ctx, jid, &log_data, &log_len);

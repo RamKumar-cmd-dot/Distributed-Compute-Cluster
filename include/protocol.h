@@ -142,6 +142,12 @@ typedef struct {
     int job_id;
 } __attribute__((packed)) JobStatusReqPayload;
 
+/* Log Retrieval & Streaming (Section 6) */
+typedef struct {
+    int job_id;
+    bool follow;                /* false for static snapshot, true for -f */
+} __attribute__((packed)) LogsReqPayload;
+
 typedef struct {
     int job_id;
     int state;                  /* JobState */
