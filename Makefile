@@ -37,6 +37,7 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	python3 tests/test_end_to_end_day3.py
 	python3 tests/test_end_to_end_day4.py
 	python3 tests/test_client_day4.py
+	python3 tests/test_client_day5.py
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
