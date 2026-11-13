@@ -59,6 +59,8 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
 
     memset(ctx->job_logs, 0, sizeof(ctx->job_logs));
     memset(ctx->job_log_lens, 0, sizeof(ctx->job_log_lens));
+    memset(ctx->log_subscribers, 0, sizeof(ctx->log_subscribers));
+    ctx->num_log_subscribers = 0;
 
     return 0;
 }
@@ -187,6 +189,7 @@ int scheduler_add_client(SchedulerContext *ctx, int sock_fd, const char *usernam
 }
 
 void scheduler_remove_client(SchedulerContext *ctx, int sock_fd) {
+    scheduler_unsubscribe_logs(ctx, sock_fd);
     pthread_mutex_lock(&ctx->clients_lock);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (ctx->clients[i].active && ctx->clients[i].sock_fd == sock_fd) {
@@ -558,6 +561,7 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
                      job->id, job->diagnosis[0] ? job->diagnosis : "failed");
         }
         scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+        scheduler_notify_log_subscribers_eof(ctx, job->id);
     }
 
     pthread_cond_signal(&ctx->schedule_cond);
@@ -900,17 +904,20 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                     JobLogsReqPayload *lreq = (JobLogsReqPayload *)payload;
                     int jid = ntohl(lreq->job_id);
                     if (jid <= 0) jid = lreq->job_id;
+                    bool follow = lreq->follow;
 
                     pthread_mutex_lock(&ctx->queue_lock);
                     JobInfo *j = scheduler_find_job(ctx, jid);
                     bool exists = (j != NULL);
+                    JobState st = j ? j->state : JOB_STATE_COMPLETED;
                     pthread_mutex_unlock(&ctx->queue_lock);
 
                     if (!exists) {
                         send_msg(sock_fd, MSG_LOGS_DATA, STATUS_ERR_NOT_FOUND, NULL, 0);
                         send_msg(sock_fd, MSG_LOGS_EOF, STATUS_ERR_NOT_FOUND, NULL, 0);
                     } else {
-                        log_line("SCHEDULER", "Client '%s' following Job %d logs", username, jid);
+                        log_line("SCHEDULER", "Client '%s' %s Job %d logs",
+                                 username, follow ? "following" : "requested", jid);
                         char *log_data = NULL;
                         uint32_t log_len = 0;
                         int g_ret = scheduler_get_job_output(ctx, jid, &log_data, &log_len);
@@ -918,7 +925,12 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                             send_msg(sock_fd, MSG_LOGS_DATA, STATUS_OK, log_data, log_len);
                             free(log_data);
                         }
-                        send_msg(sock_fd, MSG_LOGS_EOF, STATUS_OK, NULL, 0);
+                        bool is_finished = (st == JOB_STATE_COMPLETED || st == JOB_STATE_FAILED || st == JOB_STATE_CANCELLED);
+                        if (!follow || is_finished) {
+                            send_msg(sock_fd, MSG_LOGS_EOF, STATUS_OK, NULL, 0);
+                        } else {
+                            scheduler_subscribe_logs(ctx, sock_fd, jid);
+                        }
                     }
                 }
                 break;
