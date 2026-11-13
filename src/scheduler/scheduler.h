@@ -14,6 +14,12 @@ typedef struct {
 } ConnectedClient;
 
 typedef struct {
+    int sock_fd;
+    int job_id;
+    bool active;
+} LogSubscriber;
+
+typedef struct {
     int tcp_port;
     int discovery_port;
     SchedAlgo algo;
@@ -40,10 +46,12 @@ typedef struct {
     int queue_count;
     int next_job_id;
 
-    /* Job output buffers (at least 64 KB per job) */
+    /* Job output buffers (at least 64 KB per job) & log streaming subscribers */
     pthread_mutex_t logs_lock;
     char *job_logs[MAX_JOB_QUEUE];
     uint32_t job_log_lens[MAX_JOB_QUEUE];
+    LogSubscriber log_subscribers[MAX_CLIENTS];
+    int num_log_subscribers;
 } SchedulerContext;
 
 /* Core scheduler API */
@@ -60,6 +68,10 @@ JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id);
 void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update);
 void scheduler_append_job_output(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len);
 int scheduler_get_job_output(SchedulerContext *ctx, int job_id, char **out_buf, uint32_t *out_len);
+int scheduler_subscribe_logs(SchedulerContext *ctx, int sock_fd, int job_id);
+void scheduler_unsubscribe_logs(SchedulerContext *ctx, int sock_fd);
+void scheduler_forward_job_output_to_subscribers(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len);
+void scheduler_notify_log_subscribers_eof(SchedulerContext *ctx, int job_id);
 
 /* Client management */
 bool scheduler_validate_username(const char *name);

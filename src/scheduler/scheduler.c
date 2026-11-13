@@ -346,6 +346,71 @@ int scheduler_get_job_output(SchedulerContext *ctx, int job_id, char **out_buf, 
     return buf ? 0 : -1;
 }
 
+int scheduler_subscribe_logs(SchedulerContext *ctx, int sock_fd, int job_id) {
+    if (!ctx || sock_fd < 0 || job_id <= 0) return -1;
+    pthread_mutex_lock(&ctx->logs_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ctx->log_subscribers[i].active && ctx->log_subscribers[i].sock_fd == sock_fd) {
+            ctx->log_subscribers[i].job_id = job_id;
+            pthread_mutex_unlock(&ctx->logs_lock);
+            return 0;
+        }
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (!ctx->log_subscribers[i].active) {
+            ctx->log_subscribers[i].sock_fd = sock_fd;
+            ctx->log_subscribers[i].job_id = job_id;
+            ctx->log_subscribers[i].active = true;
+            ctx->num_log_subscribers++;
+            pthread_mutex_unlock(&ctx->logs_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+    return -1;
+}
+
+void scheduler_unsubscribe_logs(SchedulerContext *ctx, int sock_fd) {
+    if (!ctx || sock_fd < 0) return;
+    pthread_mutex_lock(&ctx->logs_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ctx->log_subscribers[i].active && ctx->log_subscribers[i].sock_fd == sock_fd) {
+            ctx->log_subscribers[i].active = false;
+            ctx->log_subscribers[i].sock_fd = -1;
+            ctx->log_subscribers[i].job_id = 0;
+            ctx->num_log_subscribers--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+}
+
+void scheduler_forward_job_output_to_subscribers(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len) {
+    if (!ctx || job_id <= 0 || !chunk || len == 0) return;
+    pthread_mutex_lock(&ctx->logs_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ctx->log_subscribers[i].active && ctx->log_subscribers[i].job_id == job_id) {
+            send_msg(ctx->log_subscribers[i].sock_fd, MSG_LOGS_DATA, STATUS_OK, chunk, len);
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+}
+
+void scheduler_notify_log_subscribers_eof(SchedulerContext *ctx, int job_id) {
+    if (!ctx || job_id <= 0) return;
+    pthread_mutex_lock(&ctx->logs_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ctx->log_subscribers[i].active && ctx->log_subscribers[i].job_id == job_id) {
+            send_msg(ctx->log_subscribers[i].sock_fd, MSG_LOGS_EOF, STATUS_OK, NULL, 0);
+            ctx->log_subscribers[i].active = false;
+            ctx->log_subscribers[i].sock_fd = -1;
+            ctx->log_subscribers[i].job_id = 0;
+            ctx->num_log_subscribers--;
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+}
+
 int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, const char *user, JobSubmitRespPayload *resp_out) {
     pthread_mutex_lock(&ctx->queue_lock);
 
@@ -737,6 +802,7 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                     if (hdr.payload_len >= sizeof(JobOutputPayload) + clen) {
                         const char *chunk = (const char *)payload + sizeof(JobOutputPayload);
                         scheduler_append_job_output(ctx, jid, chunk, clen);
+                        scheduler_forward_job_output_to_subscribers(ctx, jid, chunk, clen);
                     }
                 }
                 break;
