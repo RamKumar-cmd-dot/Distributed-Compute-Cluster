@@ -25,6 +25,8 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	./tests/test_member_a_day2
 	$(CC) $(CFLAGS) tests/test_member_a_day3.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day3 $(LDFLAGS)
 	./tests/test_member_a_day3
+	$(CC) $(CFLAGS) tests/test_member_a_day4.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day4 $(LDFLAGS)
+	./tests/test_member_a_day4
 	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
 	./tests/test_worker_sandbox
 	$(CC) $(CFLAGS) tests/test_worker_output_tail.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_output_tail $(LDFLAGS)
@@ -33,6 +35,7 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	python3 tests/test_client_prompt_login.py
 	python3 tests/test_client_commands.py
 	python3 tests/test_end_to_end_day3.py
+	python3 tests/test_end_to_end_day4.py
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -58,4 +61,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_worker_sandbox tests/test_worker_output_tail
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_worker_sandbox tests/test_worker_output_tail
