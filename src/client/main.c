@@ -277,17 +277,17 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     memset(&req, 0, sizeof(req));
     snprintf(req.user, sizeof(req.user), "%s", username);
     snprintf(req.binary_path, sizeof(req.binary_path), "%s", binary_path);
-    req.cores = cores;
-    req.ram_mb = ram_mb;
-    req.time_sec = time_sec;
-    req.prio = prio;
-    req.gpu = gpu;
+    req.cores = htonl(cores);
+    req.ram_mb = htonl(ram_mb);
+    req.time_sec = htonl(time_sec);
+    req.prio = htonl(prio);
+    req.gpu = htonl(gpu);
     req.is_preemptible = is_preemptible;
-    req.group_id = group_id;
-    req.cron_interval_sec = cron_interval;
-    req.num_dependencies = num_deps;
+    req.group_id = htonl(group_id);
+    req.cron_interval_sec = htonl(cron_interval);
+    req.num_dependencies = htonl(num_deps);
     for (int i = 0; i < num_deps; i++) {
-        req.depends_on[i] = depends_on[i];
+        req.depends_on[i] = htonl(depends_on[i]);
     }
 
     if (send_msg(sock_fd, MSG_JOB_SUBMIT_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
