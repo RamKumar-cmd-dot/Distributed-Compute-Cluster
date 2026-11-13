@@ -39,6 +39,11 @@ typedef struct {
     JobInfo queue[MAX_JOB_QUEUE];
     int queue_count;
     int next_job_id;
+
+    /* Job output buffers (at least 64 KB per job) */
+    pthread_mutex_t logs_lock;
+    char *job_logs[MAX_JOB_QUEUE];
+    uint32_t job_log_lens[MAX_JOB_QUEUE];
 } SchedulerContext;
 
 /* Core scheduler API */
@@ -53,6 +58,8 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
 void scheduler_trigger_scheduling(SchedulerContext *ctx);
 JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id);
 void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update);
+void scheduler_append_job_output(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len);
+int scheduler_get_job_output(SchedulerContext *ctx, int job_id, char **out_buf, uint32_t *out_len);
 
 /* Client management */
 bool scheduler_validate_username(const char *name);

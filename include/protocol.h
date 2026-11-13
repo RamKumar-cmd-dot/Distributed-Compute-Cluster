@@ -186,6 +186,12 @@ typedef struct {
     /* followed by chunk_len bytes of log text */
 } __attribute__((packed)) JobOutputPayload;
 
+/* Logs Request (Client -> Scheduler) */
+typedef struct {
+    int job_id;
+    bool follow;
+} __attribute__((packed)) JobLogsReqPayload;
+
 /* Job Status Update (Worker -> Scheduler) */
 typedef struct {
     int job_id;

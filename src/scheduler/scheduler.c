@@ -54,7 +54,11 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     pthread_mutex_init(&ctx->workers_lock, NULL);
     pthread_mutex_init(&ctx->clients_lock, NULL);
     pthread_mutex_init(&ctx->queue_lock, NULL);
+    pthread_mutex_init(&ctx->logs_lock, NULL);
     pthread_cond_init(&ctx->schedule_cond, NULL);
+
+    memset(ctx->job_logs, 0, sizeof(ctx->job_logs));
+    memset(ctx->job_log_lens, 0, sizeof(ctx->job_log_lens));
 
     return 0;
 }
@@ -137,6 +141,16 @@ void scheduler_destroy(SchedulerContext *ctx) {
     pthread_mutex_destroy(&ctx->clients_lock);
     pthread_mutex_destroy(&ctx->queue_lock);
     pthread_cond_destroy(&ctx->schedule_cond);
+
+    pthread_mutex_lock(&ctx->logs_lock);
+    for (int i = 0; i < MAX_JOB_QUEUE; i++) {
+        if (ctx->job_logs[i]) {
+            free(ctx->job_logs[i]);
+            ctx->job_logs[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+    pthread_mutex_destroy(&ctx->logs_lock);
 }
 
 void scheduler_trigger_scheduling(SchedulerContext *ctx) {
@@ -282,6 +296,56 @@ JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id) {
     return NULL;
 }
 
+void scheduler_append_job_output(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len) {
+    if (!ctx || !chunk || len == 0 || job_id <= 0 || job_id > MAX_JOB_QUEUE) return;
+    pthread_mutex_lock(&ctx->logs_lock);
+    int idx = job_id - 1;
+    if (!ctx->job_logs[idx]) {
+        ctx->job_logs[idx] = malloc(SCHEDULER_LOG_BUF_SIZE);
+        ctx->job_log_lens[idx] = 0;
+    }
+    if (ctx->job_logs[idx]) {
+        uint32_t cur = ctx->job_log_lens[idx];
+        if (cur + len <= SCHEDULER_LOG_BUF_SIZE) {
+            memcpy(ctx->job_logs[idx] + cur, chunk, len);
+            ctx->job_log_lens[idx] += len;
+        } else if (len >= SCHEDULER_LOG_BUF_SIZE) {
+            memcpy(ctx->job_logs[idx], chunk + (len - SCHEDULER_LOG_BUF_SIZE), SCHEDULER_LOG_BUF_SIZE);
+            ctx->job_log_lens[idx] = SCHEDULER_LOG_BUF_SIZE;
+        } else {
+            uint32_t keep = SCHEDULER_LOG_BUF_SIZE - len;
+            if (cur > keep) {
+                memmove(ctx->job_logs[idx], ctx->job_logs[idx] + (cur - keep), keep);
+            }
+            memcpy(ctx->job_logs[idx] + keep, chunk, len);
+            ctx->job_log_lens[idx] = SCHEDULER_LOG_BUF_SIZE;
+        }
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+}
+
+int scheduler_get_job_output(SchedulerContext *ctx, int job_id, char **out_buf, uint32_t *out_len) {
+    if (!ctx || !out_buf || !out_len || job_id <= 0 || job_id > MAX_JOB_QUEUE) return -1;
+    pthread_mutex_lock(&ctx->logs_lock);
+    int idx = job_id - 1;
+    if (!ctx->job_logs[idx] || ctx->job_log_lens[idx] == 0) {
+        *out_buf = NULL;
+        *out_len = 0;
+        pthread_mutex_unlock(&ctx->logs_lock);
+        return 0;
+    }
+    uint32_t len = ctx->job_log_lens[idx];
+    char *buf = malloc(len + 1);
+    if (buf) {
+        memcpy(buf, ctx->job_logs[idx], len);
+        buf[len] = '\0';
+        *out_buf = buf;
+        *out_len = len;
+    }
+    pthread_mutex_unlock(&ctx->logs_lock);
+    return buf ? 0 : -1;
+}
+
 int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, const char *user, JobSubmitRespPayload *resp_out) {
     pthread_mutex_lock(&ctx->queue_lock);
 
@@ -308,15 +372,24 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
     snprintf(j->binary_hash, sizeof(j->binary_hash), "%s", req->binary_hash);
 
     int cores = (int)ntohl(req->cores);
+    if (cores > 100000 && (int)req->cores > 0 && (int)req->cores <= 100000) cores = req->cores;
     if (cores <= 0) cores = req->cores;
+
     int ram = (int)ntohl(req->ram_mb);
-    if (ram <= 0) ram = req->ram_mb;
+    if (ram <= 0 || (ram > 10000000 && (int)req->ram_mb > 0 && (int)req->ram_mb <= 10000000)) ram = req->ram_mb;
+
     int time_sec = (int)ntohl(req->time_sec);
-    if (time_sec <= 0) time_sec = req->time_sec;
+    if (time_sec <= 0 || (time_sec > 10000000 && (int)req->time_sec > 0 && (int)req->time_sec <= 10000000)) time_sec = req->time_sec;
+
     int prio = (int)ntohl(req->prio);
-    if (prio < 1 || prio > 3) prio = (req->prio >= 1 && req->prio <= 3) ? req->prio : 2;
+    if (prio < 1 || prio > 3) {
+        if (req->prio >= 1 && req->prio <= 3) prio = req->prio;
+        else prio = 2;
+    }
+
     int gpu = (int)ntohl(req->gpu);
-    if (gpu < 0) gpu = (req->gpu >= 0) ? req->gpu : 0;
+    if (gpu < 0 || (gpu > 10000 && (int)req->gpu >= 0 && (int)req->gpu <= 10000)) gpu = req->gpu;
+    if (gpu < 0) gpu = 0;
 
     j->cores_req = cores;
     j->ram_req_mb = ram;
@@ -387,8 +460,11 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
 
     JobInfo *job = scheduler_find_job(ctx, job_id);
     WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+    if (!w && job && job->assigned_worker_id > 0) {
+        w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
+    }
 
-    if (job && w) {
+    if (w && job) {
         w->cores_free += job->cores_req;
         if (w->cores_free > w->cores_total) w->cores_free = w->cores_total;
         w->ram_free_mb += job->ram_req_mb;
@@ -396,7 +472,9 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
         w->gpu_free += job->gpu_req;
         if (w->gpu_free > w->gpu_total) w->gpu_free = w->gpu_total;
         if (w->running_jobs > 0) w->running_jobs--;
+    }
 
+    if (job) {
         job->state = update->state;
         job->exit_code = ntohl(update->exit_code);
         job->term_signal = ntohl(update->term_signal);
@@ -406,11 +484,13 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
 
         char evt[512];
         if (job->state == JOB_STATE_COMPLETED) {
-            log_line("SCHEDULER", "Job %d COMPLETED successfully.", job->id);
+            log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (exit code 0)", job->id);
             snprintf(evt, sizeof(evt), "[Event] Job %d COMPLETED successfully.", job->id);
         } else {
-            log_line("SCHEDULER", "Job %d FAILED: %s", job->id, job->diagnosis[0] ? job->diagnosis : "exit non-zero");
-            snprintf(evt, sizeof(evt), "[Event] Job %d FAILED. Reason: %s", job->id, job->diagnosis[0] ? job->diagnosis : "failed");
+            log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Diagnosis: %s)",
+                     job->id, job->diagnosis[0] ? job->diagnosis : "exit non-zero");
+            snprintf(evt, sizeof(evt), "[Event] Job %d FAILED. Reason: %s",
+                     job->id, job->diagnosis[0] ? job->diagnosis : "failed");
         }
         scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
     }
@@ -486,6 +566,9 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
         JobInfo *job = &ctx->queue[queued_indices[i]];
 
         WorkerInfo *best = NULL;
+        WorkerInfo *runner_up = NULL;
+        char reason[128] = "only qualifying worker";
+
         for (int w = 0; w < ctx->num_workers; w++) {
             WorkerInfo *wi = &ctx->workers[w];
             if (wi->state != WORKER_STATE_ALIVE) continue;
@@ -498,7 +581,7 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
                 continue;
             }
 
-            /* Tiebreaker order:
+            /* Tiebreaker order (Section 4D / 18):
              * (a) Idle (0 running jobs) over busy
              * (b) Lowest CPU load
              * (c) Fewest running jobs
@@ -506,15 +589,38 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             bool wi_idle = (wi->running_jobs == 0);
             bool best_idle = (best->running_jobs == 0);
             if (wi_idle && !best_idle) {
+                runner_up = best;
                 best = wi;
+                snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
             } else if (!wi_idle && best_idle) {
-                /* keep best */
+                if (!runner_up) {
+                    runner_up = wi;
+                    snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
+                }
             } else {
                 if (wi->cpu_load < best->cpu_load) {
+                    runner_up = best;
                     best = wi;
-                } else if (wi->cpu_load == best->cpu_load) {
+                    snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
+                             runner_up->id, best->cpu_load, runner_up->cpu_load);
+                } else if (wi->cpu_load > best->cpu_load) {
+                    if (!runner_up) {
+                        runner_up = wi;
+                        snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
+                                 runner_up->id, best->cpu_load, runner_up->cpu_load);
+                    }
+                } else {
                     if (wi->running_jobs < best->running_jobs) {
+                        runner_up = best;
                         best = wi;
+                        snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
+                                 runner_up->id, best->running_jobs, runner_up->running_jobs);
+                    } else {
+                        if (!runner_up) {
+                            runner_up = wi;
+                            snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
+                                     runner_up->id, best->running_jobs, runner_up->running_jobs);
+                        }
                     }
                 }
             }
@@ -543,7 +649,7 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
 
             send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
 
-            log_line("SCHEDULER", "Job %d RUNNING on Worker %d", job->id, best->id);
+            log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
 
             char evt[128];
             snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING on Worker %d.", job->id, best->id);
@@ -619,6 +725,19 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                 if (payload && hdr.payload_len >= sizeof(JobStatusUpdatePayload)) {
                     JobStatusUpdatePayload *upd = (JobStatusUpdatePayload *)payload;
                     scheduler_handle_job_completion(ctx, worker_id, upd);
+                }
+                break;
+            }
+            case MSG_WORKER_JOB_OUTPUT: {
+                if (payload && hdr.payload_len >= sizeof(JobOutputPayload)) {
+                    JobOutputPayload *out_p = (JobOutputPayload *)payload;
+                    int jid = (int)ntohl(out_p->job_id);
+                    if (jid <= 0) jid = out_p->job_id;
+                    uint32_t clen = ntohl(out_p->chunk_len);
+                    if (hdr.payload_len >= sizeof(JobOutputPayload) + clen) {
+                        const char *chunk = (const char *)payload + sizeof(JobOutputPayload);
+                        scheduler_append_job_output(ctx, jid, chunk, clen);
+                    }
                 }
                 break;
             }
@@ -706,6 +825,32 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                     int ret = scheduler_get_job_status(ctx, jid, &jresp);
                     uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_NOT_FOUND;
                     send_msg(sock_fd, MSG_JOB_STATUS_RESP, status, &jresp, sizeof(jresp));
+                }
+                break;
+            }
+            case MSG_LOGS_REQ: {
+                if (payload && hdr.payload_len >= sizeof(JobLogsReqPayload)) {
+                    JobLogsReqPayload *lreq = (JobLogsReqPayload *)payload;
+                    int jid = ntohl(lreq->job_id);
+                    if (jid <= 0) jid = lreq->job_id;
+
+                    pthread_mutex_lock(&ctx->queue_lock);
+                    JobInfo *j = scheduler_find_job(ctx, jid);
+                    bool exists = (j != NULL);
+                    pthread_mutex_unlock(&ctx->queue_lock);
+
+                    if (!exists) {
+                        send_msg(sock_fd, MSG_LOGS_DATA, STATUS_ERR_NOT_FOUND, NULL, 0);
+                    } else {
+                        char *log_data = NULL;
+                        uint32_t log_len = 0;
+                        int g_ret = scheduler_get_job_output(ctx, jid, &log_data, &log_len);
+                        if (g_ret == 0 && log_data && log_len > 0) {
+                            send_msg(sock_fd, MSG_LOGS_DATA, STATUS_OK, log_data, log_len);
+                            free(log_data);
+                        }
+                        send_msg(sock_fd, MSG_LOGS_EOF, STATUS_OK, NULL, 0);
+                    }
                 }
                 break;
             }
