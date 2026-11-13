@@ -407,19 +407,30 @@ static void handle_logs_cmd(int sock_fd, const char *cmd_line) {
         return;
     }
 
-    int job_id = atoi(arg1);
+    int job_id = 0;
+    bool follow = false;
+    if (strcmp(arg1, "-f") == 0) {
+        follow = true;
+        char *arg2 = strtok_r(NULL, " \t", &saveptr);
+        if (!arg2) {
+            printf("[Client] Usage: logs <job_id> [-f]\n");
+            return;
+        }
+        job_id = atoi(arg2);
+    } else {
+        job_id = atoi(arg1);
+        char *arg2 = strtok_r(NULL, " \t", &saveptr);
+        if (arg2 && strcmp(arg2, "-f") == 0) {
+            follow = true;
+        }
+    }
+
     if (job_id <= 0) {
-        printf("[Client] Error: Invalid job ID '%s'. Must be positive integer.\n", arg1);
+        printf("[Client] Error: Invalid job ID. Must be positive integer.\n");
         return;
     }
 
-    bool follow = false;
-    char *arg2 = strtok_r(NULL, " \t", &saveptr);
-    if (arg2 && strcmp(arg2, "-f") == 0) {
-        follow = true;
-    }
-
-    LogsReqPayload req;
+    JobLogsReqPayload req;
     memset(&req, 0, sizeof(req));
     req.job_id = htonl(job_id);
     req.follow = follow;
