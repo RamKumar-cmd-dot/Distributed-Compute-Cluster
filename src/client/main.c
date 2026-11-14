@@ -17,13 +17,20 @@
 #include "log.h"
 
 static volatile sig_atomic_t g_got_sigint = 0;
+static volatile sig_atomic_t g_in_follow_mode = 0;
 
 static void sigint_handler(int sig) {
     (void)sig;
     g_got_sigint = 1;
-    const char msg[] = "\nclient> ";
-    ssize_t w = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
-    (void)w;
+    if (!g_in_follow_mode) {
+        const char msg[] = "\nclient> ";
+        ssize_t w = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+        (void)w;
+    } else {
+        const char msg[] = "\n";
+        ssize_t w = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+        (void)w;
+    }
 }
 
 static bool is_valid_username(const char *name) {
@@ -440,11 +447,40 @@ static void handle_logs_cmd(int sock_fd, const char *cmd_line) {
         return;
     }
 
+    if (follow) {
+        g_in_follow_mode = 1;
+    }
+
     while (1) {
+        if (g_got_sigint) {
+            g_got_sigint = 0;
+            break;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = sock_fd;
+        pfd.events = POLLIN;
+
+        int pret = poll(&pfd, 1, 100);
+        if (pret < 0) {
+            if (errno == EINTR || g_got_sigint) {
+                g_got_sigint = 0;
+                break;
+            }
+            break;
+        }
+        if (pret == 0) {
+            continue; /* Timeout tick, check signals */
+        }
+
         MsgHeader hdr;
         void *payload = NULL;
         int res = recv_msg(sock_fd, &hdr, &payload);
         if (res <= 0) {
+            if (g_got_sigint) {
+                g_got_sigint = 0;
+                break;
+            }
             fprintf(stderr, "[Client] Connection closed while receiving logs.\n");
             break;
         }
@@ -487,11 +523,17 @@ static void handle_logs_cmd(int sock_fd, const char *cmd_line) {
             free(payload);
         } else if (hdr.msg_type == MSG_LOGS_EOF) {
             if (payload) free(payload);
+            if (follow) {
+                printf("-- Job %d finished --\n", job_id);
+                fflush(stdout);
+            }
             break;
         } else {
             if (payload) free(payload);
         }
     }
+
+    g_in_follow_mode = 0;
 }
 
 /* Stdin buffer for non-blocking line reading */
