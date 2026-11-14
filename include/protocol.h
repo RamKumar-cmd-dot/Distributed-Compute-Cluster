@@ -198,13 +198,6 @@ typedef struct {
     bool follow;
 } __attribute__((packed)) JobLogsReqPayload;
 
-/* Job Cancellation / Kill (Client -> Scheduler or Scheduler -> Worker) */
-typedef struct {
-    int job_id;
-} __attribute__((packed)) JobCancelReqPayload;
-
-typedef JobCancelReqPayload JobKillPayload;
-
 /* Job Status Update (Worker -> Scheduler) */
 typedef struct {
     int job_id;
@@ -220,6 +213,22 @@ typedef struct {
     int job_id;
     char event_text[256];
 } __attribute__((packed)) EventPushPayload;
+
+/* Job Cancellation (Client -> Scheduler) */
+typedef struct {
+    int job_id;
+    char username[MAX_USERNAME_LEN];
+} __attribute__((packed)) JobCancelReqPayload;
+
+typedef struct {
+    int job_id;
+    char message[128];
+} __attribute__((packed)) JobCancelRespPayload;
+
+/* Worker Job Kill (Scheduler -> Worker) */
+typedef struct {
+    int job_id;
+} __attribute__((packed)) JobKillPayload;
 
 /* Node info item for cluster status */
 typedef struct {

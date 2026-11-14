@@ -584,6 +584,84 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
     return STATUS_OK;
 }
 
+int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username, char *msg_out, size_t msg_len) {
+    if (!ctx) return -1;
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (!job) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
+        return STATUS_ERR_NOT_FOUND;
+    }
+
+    if (job->state == JOB_STATE_COMPLETED || job->state == JOB_STATE_FAILED ||
+        job->state == JOB_STATE_FAILED_PERMANENT || job->state == JOB_STATE_CANCELLED) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d is already %s.", job_id, job_state_str(job->state));
+        return STATUS_ERR_INVALID_REQ;
+    }
+
+    int worker_to_kill = -1;
+    int worker_sock = -1;
+    char job_owner[MAX_USERNAME_LEN];
+    snprintf(job_owner, sizeof(job_owner), "%s", job->user);
+
+    if (job->state == JOB_STATE_RUNNING) {
+        job->state = JOB_STATE_CANCELLED;
+        job->end_time = time(NULL);
+        snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
+
+        pthread_mutex_lock(&ctx->workers_lock);
+        WorkerInfo *w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
+        if (w) {
+            w->cores_free += job->cores_req;
+            if (w->cores_free > w->cores_total) w->cores_free = w->cores_total;
+            w->ram_free_mb += job->ram_req_mb;
+            if (w->ram_free_mb > w->ram_total_mb) w->ram_free_mb = w->ram_total_mb;
+            w->gpu_free += job->gpu_req;
+            if (w->gpu_free > w->gpu_total) w->gpu_free = w->gpu_total;
+            if (w->running_jobs > 0) w->running_jobs--;
+
+            worker_to_kill = w->id;
+            worker_sock = w->sock_fd;
+        }
+        pthread_mutex_unlock(&ctx->workers_lock);
+    } else {
+        job->state = JOB_STATE_CANCELLED;
+        job->end_time = time(NULL);
+        snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
+    }
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+
+    /* Send MSG_WORKER_JOB_KILL to worker if running */
+    if (worker_to_kill > 0 && worker_sock >= 0) {
+        JobKillPayload kp;
+        kp.job_id = htonl(job_id);
+        send_msg(worker_sock, MSG_WORKER_JOB_KILL, STATUS_OK, &kp, sizeof(kp));
+    }
+
+    /* Terminate any active follow streams for this job */
+    scheduler_notify_log_subscribers_eof(ctx, job_id);
+
+    /* Broadcast cancellation event to client(s) */
+    char evt[256];
+    snprintf(evt, sizeof(evt), "[Event] Job %d CANCELLED (requested by %s).", job_id, username ? username : job_owner);
+    scheduler_broadcast_event_to_user(ctx, job_owner, job_id, evt);
+    if (username && strcmp(username, job_owner) != 0) {
+        scheduler_broadcast_event_to_user(ctx, username, job_id, evt);
+    }
+
+    log_line("SCHEDULER", "Job %d CANCELLED by %s.", job_id, username ? username : job_owner);
+
+    /* Trigger scheduling to run any pending queued jobs */
+    scheduler_trigger_scheduling(ctx);
+
+    if (msg_out) snprintf(msg_out, msg_len, "Job %d cancelled successfully.", job_id);
+    return STATUS_OK;
+}
+
 void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update) {
     pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
@@ -592,6 +670,13 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     if (job_id <= 0) job_id = update->job_id;
 
     JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (job && job->state == JOB_STATE_CANCELLED) {
+        /* Already cancelled and resources were already reclaimed */
+        pthread_cond_signal(&ctx->schedule_cond);
+        pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
+        return;
+    }
     WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
     if (!w && job && job->assigned_worker_id > 0) {
         w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
@@ -1046,64 +1131,6 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                 }
                 break;
             }
-            case MSG_CANCEL_REQ: {
-                if (payload && hdr.payload_len >= sizeof(JobCancelReqPayload)) {
-                    JobCancelReqPayload *creq = (JobCancelReqPayload *)payload;
-                    int jid = ntohl(creq->job_id);
-                    if (jid <= 0) jid = creq->job_id;
-
-                    pthread_mutex_lock(&ctx->queue_lock);
-                    JobInfo *j = scheduler_find_job(ctx, jid);
-                    if (!j) {
-                        pthread_mutex_unlock(&ctx->queue_lock);
-                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_ERR_NOT_FOUND, NULL, 0);
-                        break;
-                    }
-
-                    if (j->state == JOB_STATE_COMPLETED || j->state == JOB_STATE_FAILED ||
-                        j->state == JOB_STATE_FAILED_PERMANENT || j->state == JOB_STATE_CANCELLED) {
-                        pthread_mutex_unlock(&ctx->queue_lock);
-                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_ERR_INVALID_REQ, NULL, 0);
-                        break;
-                    }
-
-                    if (j->state == JOB_STATE_QUEUED || j->state == JOB_STATE_WAITING) {
-                        j->state = JOB_STATE_CANCELLED;
-                        snprintf(j->diagnosis, sizeof(j->diagnosis), "Cancelled by user");
-                        j->end_time = time(NULL);
-                        log_line("SCHEDULER", "Job %d %s -> CANCELLED (requested by %s)",
-                                 j->id, (j->state == JOB_STATE_QUEUED ? "QUEUED" : "WAITING"), username);
-                        char evt[512];
-                        snprintf(evt, sizeof(evt), "[Event] Job %d %s -> CANCELLED (requested by %s).",
-                                 j->id, (j->state == JOB_STATE_QUEUED ? "QUEUED" : "WAITING"), username);
-                        scheduler_broadcast_event_to_user(ctx, j->user, j->id, evt);
-                        pthread_mutex_unlock(&ctx->queue_lock);
-                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
-                        break;
-                    }
-
-                    if (j->state == JOB_STATE_RUNNING) {
-                        int wid = j->assigned_worker_id;
-                        pthread_mutex_unlock(&ctx->queue_lock);
-
-                        pthread_mutex_lock(&ctx->workers_lock);
-                        WorkerInfo *w = scheduler_find_worker_by_id(ctx, wid);
-                        if (w && w->sock_fd >= 0) {
-                            JobCancelReqPayload kpay;
-                            kpay.job_id = htonl(jid);
-                            send_msg(w->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kpay, sizeof(kpay));
-                            log_line("SCHEDULER", "Sent MSG_WORKER_JOB_KILL for Job %d to Worker %d", jid, wid);
-                        }
-                        pthread_mutex_unlock(&ctx->workers_lock);
-                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
-                        break;
-                    }
-
-                    pthread_mutex_unlock(&ctx->queue_lock);
-                    send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
-                }
-                break;
-            }
             case MSG_LOGS_REQ: {
                 if (payload && hdr.payload_len >= sizeof(JobLogsReqPayload)) {
                     JobLogsReqPayload *lreq = (JobLogsReqPayload *)payload;
@@ -1137,6 +1164,26 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                             scheduler_subscribe_logs(ctx, sock_fd, jid);
                         }
                     }
+                }
+                break;
+            }
+            case MSG_CANCEL_REQ: {
+                if (payload && hdr.payload_len >= sizeof(JobCancelReqPayload)) {
+                    JobCancelReqPayload *creq = (JobCancelReqPayload *)payload;
+                    int jid = ntohl(creq->job_id);
+                    if (jid <= 0) jid = creq->job_id;
+                    const char *user = (creq->username[0] != '\0') ? creq->username : username;
+                    JobCancelRespPayload cresp;
+                    memset(&cresp, 0, sizeof(cresp));
+                    cresp.job_id = htonl(jid);
+                    int ret = scheduler_cancel_job(ctx, jid, user, cresp.message, sizeof(cresp.message));
+                    uint16_t status = STATUS_OK;
+                    if (ret == STATUS_ERR_NOT_FOUND) {
+                        status = STATUS_ERR_NOT_FOUND;
+                    } else if (ret != STATUS_OK) {
+                        status = STATUS_ERR_INVALID_REQ;
+                    }
+                    send_msg(sock_fd, MSG_CANCEL_RESP, status, &cresp, sizeof(cresp));
                 }
                 break;
             }

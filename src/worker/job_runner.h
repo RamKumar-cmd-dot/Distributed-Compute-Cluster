@@ -36,6 +36,7 @@ typedef struct {
 void job_manager_init(JobManager *jm);
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch);
 int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id);
+int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id);
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);

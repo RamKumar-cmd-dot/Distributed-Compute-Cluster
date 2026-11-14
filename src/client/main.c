@@ -555,6 +555,64 @@ static void handle_logs_cmd(int sock_fd, const char *cmd_line) {
     g_in_follow_mode = 0;
 }
 
+/* Section 3 & 4: cancel command */
+static void handle_cancel_cmd(int sock_fd, const char *username, const char *cmd_line) {
+    char copy[256];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *saveptr = NULL;
+    strtok_r(copy, " \t", &saveptr); /* "cancel" */
+    char *arg = strtok_r(NULL, " \t", &saveptr);
+    if (!arg) {
+        printf("[Client] Usage: cancel <job_id>\n");
+        return;
+    }
+
+    int job_id = atoi(arg);
+    if (job_id <= 0) {
+        printf("[Client] Error: Invalid job ID '%s'. Must be positive integer.\n", arg);
+        return;
+    }
+
+    JobCancelReqPayload req;
+    memset(&req, 0, sizeof(req));
+    req.job_id = htonl(job_id);
+    snprintf(req.username, sizeof(req.username), "%s", username);
+
+    if (send_msg(sock_fd, MSG_CANCEL_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send cancel request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_CANCEL_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving cancel response.\n");
+        return;
+    }
+
+    if (resp_hdr.status == STATUS_ERR_NOT_FOUND) {
+        printf("[Job %d] Not found.\n", job_id);
+    } else if (resp_hdr.status != STATUS_OK) {
+        if (payload && resp_hdr.payload_len >= sizeof(JobCancelRespPayload)) {
+            JobCancelRespPayload *resp = (JobCancelRespPayload *)payload;
+            printf("[Job %d] %s\n", job_id, resp->message);
+        } else {
+            printf("[Job %d] Failed to cancel (error code %d).\n", job_id, resp_hdr.status);
+        }
+    } else {
+        if (payload && resp_hdr.payload_len >= sizeof(JobCancelRespPayload)) {
+            JobCancelRespPayload *resp = (JobCancelRespPayload *)payload;
+            printf("[Job %d] %s\n", job_id, resp->message);
+        } else {
+            printf("[Job %d] Cancelled successfully.\n", job_id);
+        }
+    }
+
+    if (payload) free(payload);
+}
+
 /* Stdin buffer for non-blocking line reading */
 static char g_stdin_buf[2048];
 static size_t g_stdin_len = 0;
@@ -717,6 +775,8 @@ int main(int argc, char *argv[]) {
                 handle_status_cmd(sock_fd, line);
             } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
                 handle_logs_cmd(sock_fd, line);
+            } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                handle_cancel_cmd(sock_fd, username, line);
             } else if (line[0] != '\0') {
                 printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
             }
@@ -799,6 +859,8 @@ int main(int argc, char *argv[]) {
                     handle_status_cmd(sock_fd, line);
                 } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
                     handle_logs_cmd(sock_fd, line);
+                } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
+                    handle_cancel_cmd(sock_fd, username, line);
                 } else if (line[0] != '\0') {
                     printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
                 }

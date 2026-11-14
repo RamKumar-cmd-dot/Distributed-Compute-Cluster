@@ -267,6 +267,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->start_time = time(NULL);
     aj->is_running = true;
     aj->killed_by_watchdog = false;
+    aj->cancelled = false;
     aj->log_offset = 0;
     aj->last_tail_ms = get_time_ms();
     jm->count++;
@@ -318,6 +319,10 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
 
     log_line(tag, "Cannot cancel Job %d: job not found or not running.", job_id);
     return -1;
+}
+
+int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id) {
+    return job_manager_cancel_job(jm, ctx, job_id);
 }
 
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
