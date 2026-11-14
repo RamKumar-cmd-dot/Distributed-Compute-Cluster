@@ -786,6 +786,25 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                         }
                     }
                     pthread_mutex_unlock(&ctx->workers_lock);
+
+                    /* Update master tracking of per-job telemetry (Section 4C) */
+                    int rcount = ntohl(hb->running_jobs_count);
+                    if (rcount > 0 && hdr.payload_len >= sizeof(WorkerHeartbeatPayload) + (size_t)rcount * sizeof(JobTelemetryItem)) {
+                        JobTelemetryItem *items = (JobTelemetryItem *)((char *)payload + sizeof(WorkerHeartbeatPayload));
+                        pthread_mutex_lock(&ctx->queue_lock);
+                        for (int k = 0; k < rcount; k++) {
+                            int jid = ntohl(items[k].job_id);
+                            JobInfo *j = scheduler_find_job(ctx, jid);
+                            if (j) {
+                                uint32_t ram = ntohl(items[k].telemetry.current_ram_mb);
+                                if (ram > j->peak_ram_mb) {
+                                    j->peak_ram_mb = ram;
+                                }
+                            }
+                        }
+                        pthread_mutex_unlock(&ctx->queue_lock);
+                    }
+
                     scheduler_trigger_scheduling(ctx);
                 }
                 break;

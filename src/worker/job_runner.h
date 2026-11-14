@@ -4,6 +4,7 @@
 #include "common.h"
 #include "protocol.h"
 #include "worker.h"
+#include "telemetry.h"
 #include <sys/types.h>
 #include <stdbool.h>
 
@@ -22,6 +23,8 @@ typedef struct {
     bool killed_by_watchdog;
     off_t log_offset;          /* Current offset in output.log */
     uint64_t last_tail_ms;     /* Timestamp (ms) when output was last read */
+    JobTelemetry last_telemetry; /* Live OS resource telemetry */
+    uint32_t peak_ram_mb;      /* Peak RAM observed during lifetime */
 } ActiveJob;
 
 typedef struct {
@@ -34,6 +37,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
+int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);
 int job_manager_active_count(JobManager *jm);
 int cleanup_job_directory(int job_id);
 

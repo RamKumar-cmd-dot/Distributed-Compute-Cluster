@@ -187,16 +187,10 @@ static void run_worker_loop(WorkerContext *ctx) {
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
         job_manager_stream_output(&g_job_mgr, ctx);
 
-        /* Send heartbeat every 2 seconds */
+        /* Send heartbeat every 2 seconds with CPU load and per-job telemetry (Section 4C & 5D) */
         time_t now = time(NULL);
         if (now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC) {
-            WorkerHeartbeatPayload hb;
-            memset(&hb, 0, sizeof(hb));
-            hb.worker_id = htonl(ctx->id);
-            hb.cpu_load = 0;
-            hb.running_jobs_count = htonl(job_manager_active_count(&g_job_mgr));
-
-            if (send_msg(ctx->sock_fd, MSG_WORKER_HEARTBEAT, STATUS_OK, &hb, sizeof(hb)) < 0) {
+            if (job_manager_send_heartbeat(&g_job_mgr, ctx) < 0) {
                 log_line(tag, "Failed to send heartbeat. Connection lost.");
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;

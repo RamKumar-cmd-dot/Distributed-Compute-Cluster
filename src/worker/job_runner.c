@@ -2,6 +2,7 @@
 #include "sandbox.h"
 #include "socket_helper.h"
 #include "log.h"
+#include "telemetry.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,12 @@
 #include <libgen.h>
 #include <dirent.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <libkern/OSByteOrder.h>
+#define htobe64(x) OSSwapHostToBigInt64(x)
+#else
+#include <endian.h>
+#endif
 
 static uint64_t get_time_ms(void) {
     struct timespec ts;
@@ -107,9 +114,59 @@ void job_manager_stream_output(JobManager *jm, WorkerContext *ctx) {
         if (aj->is_running) {
             if (now_ms - aj->last_tail_ms >= 500) {
                 job_manager_stream_output_for_job(aj, ctx);
+
+                /* Periodically refresh telemetry snapshot and peak RAM */
+                JobTelemetry telem;
+                if (read_process_telemetry(aj->pid, &telem) == 0) {
+                    aj->last_telemetry = telem;
+                    if (telem.current_ram_mb > aj->peak_ram_mb) {
+                        aj->peak_ram_mb = telem.current_ram_mb;
+                    }
+                }
             }
         }
     }
+}
+
+int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
+    if (!ctx || ctx->sock_fd < 0) return -1;
+
+    int cpu_load = worker_get_cpu_load(ctx->cores);
+    int active_count = job_manager_active_count(jm);
+
+    size_t total_payload_len = sizeof(WorkerHeartbeatPayload) +
+                               (size_t)active_count * sizeof(JobTelemetryItem);
+    char *buf = malloc(total_payload_len);
+    if (!buf) return -1;
+
+    WorkerHeartbeatPayload *hb = (WorkerHeartbeatPayload *)buf;
+    hb->worker_id = htonl(ctx->id);
+    hb->cpu_load = htonl(cpu_load);
+    hb->running_jobs_count = htonl(active_count);
+
+    JobTelemetryItem *items = (JobTelemetryItem *)(buf + sizeof(WorkerHeartbeatPayload));
+    int idx = 0;
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (aj->is_running) {
+            JobTelemetry telem;
+            if (read_process_telemetry(aj->pid, &telem) == 0) {
+                aj->last_telemetry = telem;
+                if (telem.current_ram_mb > aj->peak_ram_mb) {
+                    aj->peak_ram_mb = telem.current_ram_mb;
+                }
+            }
+            items[idx].job_id = htonl(aj->job_id);
+            items[idx].telemetry.current_ram_mb = htonl(aj->last_telemetry.current_ram_mb);
+            items[idx].telemetry.page_faults = htobe64(aj->last_telemetry.page_faults);
+            items[idx].telemetry.cpu_time_sec = aj->last_telemetry.cpu_time_sec;
+            idx++;
+        }
+    }
+
+    int ret = send_msg(ctx->sock_fd, MSG_WORKER_HEARTBEAT, STATUS_OK, buf, (uint32_t)total_payload_len);
+    free(buf);
+    return ret;
 }
 
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch) {
@@ -245,6 +302,7 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             JobStatusUpdatePayload upd;
             memset(&upd, 0, sizeof(upd));
             upd.job_id = htonl(aj->job_id);
+            upd.peak_ram_mb = htonl(aj->peak_ram_mb);
 
             int exit_code = 0;
             int term_signal = 0;
