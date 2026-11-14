@@ -573,8 +573,10 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
     resp_out->effective_prio = htonl(found->effective_prio);
     resp_out->gpu_req = htonl(found->gpu_req);
     resp_out->attempts = htonl(found->attempts);
-    resp_out->current_ram_mb = htonl(found->peak_ram_mb);
+    resp_out->current_ram_mb = htonl(found->current_ram_mb ? found->current_ram_mb : found->peak_ram_mb);
     resp_out->peak_ram_mb = htonl(found->peak_ram_mb);
+    resp_out->page_faults = htobe64(found->page_faults);
+    resp_out->cpu_time_sec = found->cpu_time_sec;
     resp_out->exit_code = htonl(found->exit_code);
     snprintf(resp_out->diagnosis, sizeof(resp_out->diagnosis), "%s", found->diagnosis);
 
@@ -917,11 +919,14 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                         pthread_mutex_lock(&ctx->queue_lock);
                         for (int k = 0; k < rcount; k++) {
                             int jid = ntohl(items[k].job_id);
+                            if (jid <= 0) jid = items[k].job_id;
                             JobInfo *j = scheduler_find_job(ctx, jid);
                             if (j) {
-                                uint32_t ram = ntohl(items[k].telemetry.current_ram_mb);
-                                if (ram > j->peak_ram_mb) {
-                                    j->peak_ram_mb = ram;
+                                j->current_ram_mb = ntohl(items[k].telemetry.current_ram_mb);
+                                j->page_faults = be64toh(items[k].telemetry.page_faults);
+                                j->cpu_time_sec = items[k].telemetry.cpu_time_sec;
+                                if (j->current_ram_mb > j->peak_ram_mb) {
+                                    j->peak_ram_mb = j->current_ram_mb;
                                 }
                             }
                         }

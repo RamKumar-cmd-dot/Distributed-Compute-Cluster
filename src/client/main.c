@@ -380,6 +380,9 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
         JobState st = (JobState)ntohl(resp->state);
         int wid = (int)ntohl(resp->assigned_worker_id);
 
+        if (st == JOB_STATE_RUNNING) {
+            printf("Job %d [RUNNING]\n", jid);
+        }
         printf("[Job %d] Status: %s\n", jid, job_state_str(st));
         if (resp->user[0] != '\0') {
             printf("[Job %d] User: %s\n", jid, resp->user);
@@ -388,6 +391,22 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
             printf("[Job %d] Assigned to: Worker %d\n", jid, wid);
         } else {
             printf("[Job %d] Assigned to: None\n", jid);
+        }
+
+        int ram_lim = (int)ntohl(resp->ram_req_mb);
+        if (ram_lim <= 0) ram_lim = resp->ram_req_mb;
+
+        if (st == JOB_STATE_RUNNING) {
+            uint32_t cur_ram = ntohl(resp->current_ram_mb);
+            uint64_t faults = be64toh(resp->page_faults);
+            printf("- Current RAM: %uMB / %dMB Limit\n", cur_ram, ram_lim);
+            printf("- Page Faults: %lu\n", (unsigned long)faults);
+            printf("- CPU Time: %.1fs\n", resp->cpu_time_sec);
+        } else if (st == JOB_STATE_COMPLETED || st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT || st == JOB_STATE_CANCELLED) {
+            uint32_t peak = ntohl(resp->peak_ram_mb);
+            if (peak > 0) {
+                printf("- Peak RAM: %uMB / %dMB Limit\n", peak, ram_lim);
+            }
         }
 
         if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {

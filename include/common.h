@@ -6,6 +6,14 @@
 #include <time.h>
 #include <sys/types.h>
 
+#if defined(__APPLE__)
+#include <libkern/OSByteOrder.h>
+#define htobe64(x) OSSwapHostToBigInt64(x)
+#define be64toh(x) OSSwapBigToHostInt64(x)
+#else
+#include <endian.h>
+#endif
+
 /* Bounded Queue and Limits */
 #define MAX_JOB_QUEUE               1024
 #define MAX_WORKERS                 256
@@ -116,7 +124,10 @@ typedef struct {
     int exit_code;
     int term_signal;
     char diagnosis[MAX_DIAGNOSIS_LEN];
+    uint32_t current_ram_mb;
     uint32_t peak_ram_mb;
+    uint64_t page_faults;
+    double cpu_time_sec;
     int latest_checkpoint_num;
     uint32_t latest_checkpoint_size;
     time_t latest_checkpoint_time;
