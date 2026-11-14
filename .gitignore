@@ -19,6 +19,7 @@
 /tests/test_member_a_day2
 /tests/test_member_a_day3
 /tests/test_member_a_day4
+/tests/test_member_a_day5
 /tests/test_worker_sandbox
 /tests/test_worker_output_tail
 /tests/test_worker_heartbeat_telemetry
