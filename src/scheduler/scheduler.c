@@ -202,8 +202,29 @@ void scheduler_remove_client(SchedulerContext *ctx, int sock_fd) {
     pthread_mutex_unlock(&ctx->clients_lock);
 }
 
+void scheduler_broadcast_event(SchedulerContext *ctx, int job_id, const char *event_text) {
+    if (!ctx || !event_text) return;
+
+    EventPushPayload payload;
+    memset(&payload, 0, sizeof(payload));
+    payload.job_id = htonl(job_id);
+    strncpy(payload.event_text, event_text, sizeof(payload.event_text) - 1);
+
+    pthread_mutex_lock(&ctx->clients_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (ctx->clients[i].active) {
+            send_msg(ctx->clients[i].sock_fd, MSG_EVENT_PUSH, STATUS_OK, &payload, sizeof(payload));
+        }
+    }
+    pthread_mutex_unlock(&ctx->clients_lock);
+}
+
 void scheduler_broadcast_event_to_user(SchedulerContext *ctx, const char *username, int job_id, const char *event_text) {
-    if (!ctx || !username || !event_text) return;
+    if (!ctx || !event_text) return;
+    if (!username || username[0] == '\0') {
+        scheduler_broadcast_event(ctx, job_id, event_text);
+        return;
+    }
 
     EventPushPayload payload;
     memset(&payload, 0, sizeof(payload));
@@ -264,7 +285,39 @@ int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRe
     return id;
 }
 
+static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) {
+    pthread_mutex_lock(&ctx->queue_lock);
+    for (int i = 0; i < ctx->queue_count; i++) {
+        JobInfo *job = &ctx->queue[i];
+        if (job->state == JOB_STATE_RUNNING && job->assigned_worker_id == worker_id) {
+            job->attempts++;
+            if (job->attempts >= MAX_RETRY_ATTEMPTS) {
+                job->state = JOB_STATE_FAILED_PERMANENT;
+                snprintf(job->diagnosis, sizeof(job->diagnosis), "Worker %d died (exceeded %d retries)",
+                         worker_id, MAX_RETRY_ATTEMPTS);
+                log_line("SCHEDULER", "Job %d RUNNING -> LOST -> FAILED_PERMANENT", job->id);
+                char evt[128];
+                snprintf(evt, sizeof(evt), "[Event] Job %d FAILED_PERMANENT (exceeded %d retries).",
+                         job->id, MAX_RETRY_ATTEMPTS);
+                scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+            } else {
+                job->state = JOB_STATE_QUEUED;
+                job->assigned_worker_id = 0;
+                job->queued_time = time(NULL);
+                log_line("SCHEDULER", "Job %d RUNNING -> LOST -> QUEUED", job->id);
+                char evt[128];
+                snprintf(evt, sizeof(evt), "[Event] Job %d (attempt %d) moved back to QUEUED.",
+                         job->id, job->attempts);
+                scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->queue_lock);
+    scheduler_trigger_scheduling(ctx);
+}
+
 void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
+    bool became_dead = false;
     pthread_mutex_lock(&ctx->workers_lock);
     for (int i = 0; i < ctx->num_workers; i++) {
         if (ctx->workers[i].id == worker_id) {
@@ -272,12 +325,22 @@ void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
                 close(ctx->workers[i].sock_fd);
                 ctx->workers[i].sock_fd = -1;
             }
-            ctx->workers[i].state = WORKER_STATE_DEAD;
-            log_line("SCHEDULER", "Worker %d disconnected.", worker_id);
+            if (ctx->workers[i].state != WORKER_STATE_DEAD) {
+                ctx->workers[i].state = WORKER_STATE_DEAD;
+                became_dead = true;
+                log_line("SCHEDULER", "Worker %d -> DEAD (connection dropped)", worker_id);
+                char evt[128];
+                snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d DEAD.", worker_id);
+                scheduler_broadcast_event(ctx, 0, evt);
+            }
             break;
         }
     }
     pthread_mutex_unlock(&ctx->workers_lock);
+
+    if (became_dead) {
+        scheduler_handle_worker_death(ctx, worker_id);
+    }
     scheduler_trigger_scheduling(ctx);
 }
 
@@ -739,6 +802,55 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
     pthread_mutex_unlock(&ctx->workers_lock);
 }
 
+void scheduler_check_worker_heartbeats(SchedulerContext *ctx) {
+    if (!ctx) return;
+    time_t now = time(NULL);
+
+    int dead_worker_ids[MAX_WORKERS];
+    int num_dead = 0;
+
+    pthread_mutex_lock(&ctx->workers_lock);
+    for (int i = 0; i < ctx->num_workers; i++) {
+        WorkerInfo *w = &ctx->workers[i];
+        if (w->state == WORKER_STATE_DEAD) continue;
+
+        time_t elapsed = now - w->last_heartbeat;
+        int missed = (int)(elapsed / HEARTBEAT_INTERVAL_SEC);
+        w->missed_heartbeats = missed;
+
+        if (missed >= 3) {
+            if (w->state != WORKER_STATE_DEAD) {
+                w->state = WORKER_STATE_DEAD;
+                log_line("SCHEDULER", "Worker %d -> DEAD (3 missed heartbeats)", w->id);
+
+                char evt[128];
+                snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d DEAD.", w->id);
+                scheduler_broadcast_event(ctx, 0, evt);
+
+                if (w->sock_fd >= 0) {
+                    close(w->sock_fd);
+                    w->sock_fd = -1;
+                }
+                dead_worker_ids[num_dead++] = w->id;
+            }
+        } else if (missed >= 1) {
+            if (w->state == WORKER_STATE_ALIVE) {
+                w->state = WORKER_STATE_SUSPECTED;
+                log_line("SCHEDULER", "Worker %d -> SUSPECTED (missed heartbeat)", w->id);
+
+                char evt[128];
+                snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).", w->id);
+                scheduler_broadcast_event(ctx, 0, evt);
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->workers_lock);
+
+    for (int d = 0; d < num_dead; d++) {
+        scheduler_handle_worker_death(ctx, dead_worker_ids[d]);
+    }
+}
+
 static void *scheduler_engine_thread_fn(void *arg) {
     SchedulerContext *ctx = (SchedulerContext *)arg;
 
@@ -754,6 +866,7 @@ static void *scheduler_engine_thread_fn(void *arg) {
         pthread_mutex_unlock(&ctx->queue_lock);
 
         if (!ctx->running) break;
+        scheduler_check_worker_heartbeats(ctx);
         run_scheduling_pass(ctx);
     }
 
@@ -783,6 +896,7 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                         w->cpu_load = (cpu >= 0 && cpu <= 100) ? cpu : hb->cpu_load;
                         if (w->state == WORKER_STATE_SUSPECTED) {
                             w->state = WORKER_STATE_ALIVE;
+                            log_line("SCHEDULER", "Worker %d -> ALIVE (heartbeat received)", worker_id);
                         }
                     }
                     pthread_mutex_unlock(&ctx->workers_lock);

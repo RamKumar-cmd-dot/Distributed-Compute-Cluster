@@ -77,11 +77,13 @@ void scheduler_notify_log_subscribers_eof(SchedulerContext *ctx, int job_id);
 bool scheduler_validate_username(const char *name);
 int scheduler_add_client(SchedulerContext *ctx, int sock_fd, const char *username);
 void scheduler_remove_client(SchedulerContext *ctx, int sock_fd);
+void scheduler_broadcast_event(SchedulerContext *ctx, int job_id, const char *event_text);
 void scheduler_broadcast_event_to_user(SchedulerContext *ctx, const char *username, int job_id, const char *event_text);
 
 /* Worker management */
 int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRegisterReqPayload *req, const char *ip, int port);
 void scheduler_remove_worker(SchedulerContext *ctx, int worker_id);
 WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id);
+void scheduler_check_worker_heartbeats(SchedulerContext *ctx);
 
 #endif /* OSN_SCHEDULER_H */
