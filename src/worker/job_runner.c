@@ -308,9 +308,15 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             int term_signal = 0;
             JobState state = JOB_STATE_COMPLETED;
 
-            if (aj->killed_by_watchdog) {
+            if (aj->cancelled) {
+                state = JOB_STATE_CANCELLED;
+                term_signal = SIGKILL;
+                upd.term_signal = htonl(term_signal);
+                snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Cancelled by user");
+            } else if (aj->killed_by_watchdog) {
                 state = JOB_STATE_FAILED;
                 term_signal = SIGKILL;
+                upd.term_signal = htonl(term_signal);
                 snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
                          aj->time_limit_sec);
             } else if (WIFEXITED(status)) {
@@ -319,13 +325,12 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
                 if (exit_code == 0) {
                     state = JOB_STATE_COMPLETED;
                     snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited successfully");
+                } else if (exit_code == 127) {
+                    state = JOB_STATE_FAILED;
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code 127 (command not found)");
                 } else {
                     state = JOB_STATE_FAILED;
-                    if (exit_code == 127) {
-                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code 127 (command not found)");
-                    } else {
-                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code %d", exit_code);
-                    }
+                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Exited with code %d", exit_code);
                 }
             } else if (WIFSIGNALED(status)) {
                 term_signal = WTERMSIG(status);
@@ -334,15 +339,57 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
                 exit_code = 128 + term_signal;
                 upd.exit_code = htonl(exit_code);
 
-                if (term_signal == SIGSEGV) {
-                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 11 (SIGSEGV - Segmentation Fault)");
-                } else if (term_signal == SIGFPE) {
-                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 8 (SIGFPE - Floating Point Exception)");
-                } else if (term_signal == SIGXCPU) {
-                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
-                             aj->time_limit_sec);
-                } else {
-                    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal %d", term_signal);
+                switch (term_signal) {
+                    case SIGSEGV:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 11 (SIGSEGV - Segmentation Fault)");
+                        break;
+                    case SIGFPE:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 8 (SIGFPE - Floating Point Exception)");
+                        break;
+                    case SIGXCPU:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
+                                 aj->time_limit_sec);
+                        break;
+                    case SIGILL:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 4 (SIGILL - Illegal Instruction)");
+                        break;
+                    case SIGBUS:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 7 (SIGBUS - Bus Error)");
+                        break;
+                    case SIGABRT:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 6 (SIGABRT - Aborted)");
+                        break;
+                    case SIGKILL:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 9 (SIGKILL - Killed)");
+                        break;
+                    case SIGTERM:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 15 (SIGTERM - Terminated)");
+                        break;
+                    case SIGINT:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 2 (SIGINT - Interrupt)");
+                        break;
+                    case SIGPIPE:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 13 (SIGPIPE - Broken Pipe)");
+                        break;
+#ifdef SIGSYS
+                    case SIGSYS:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 31 (SIGSYS - Bad System Call)");
+                        break;
+#endif
+#ifdef SIGTRAP
+                    case SIGTRAP:
+                        snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 5 (SIGTRAP - Trace/Breakpoint Trap)");
+                        break;
+#endif
+                    default: {
+                        const char *sname = strsignal(term_signal);
+                        if (sname) {
+                            snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal %d (%s)", term_signal, sname);
+                        } else {
+                            snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal %d", term_signal);
+                        }
+                        break;
+                    }
                 }
             }
 

@@ -21,6 +21,7 @@ typedef struct {
     time_t start_time;
     bool is_running;
     bool killed_by_watchdog;
+    bool cancelled;            /* Marked when cancelled by user/scheduler */
     off_t log_offset;          /* Current offset in output.log */
     uint64_t last_tail_ms;     /* Timestamp (ms) when output was last read */
     JobTelemetry last_telemetry; /* Live OS resource telemetry */
