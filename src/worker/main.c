@@ -178,6 +178,11 @@ static void run_worker_loop(WorkerContext *ctx) {
             if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
                 hdr.payload_len >= sizeof(JobDispatchPayload)) {
                 job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload);
+            } else if (hdr.msg_type == MSG_WORKER_JOB_KILL && payload &&
+                       hdr.payload_len >= sizeof(int)) {
+                int jid = (int)ntohl(*(int *)payload);
+                if (jid <= 0) jid = *(int *)payload;
+                job_manager_cancel_job(&g_job_mgr, ctx, jid);
             }
 
             if (payload) free(payload);

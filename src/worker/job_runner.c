@@ -274,6 +274,52 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     return 0;
 }
 
+int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
+    if (!jm || !ctx) return -1;
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (aj->is_running && aj->job_id == job_id) {
+            aj->cancelled = true;
+            log_line(tag, "Cancelling Job %d (PID %d)...", aj->job_id, aj->pid);
+
+            /* Kill with SIGKILL and reap with waitpid to prevent zombies (Section 5C) */
+            kill(aj->pid, SIGKILL);
+            int status = 0;
+            waitpid(aj->pid, &status, 0);
+
+            /* Flush any remainder from output.log before final report */
+            job_manager_stream_output_for_job(aj, ctx);
+
+            JobStatusUpdatePayload upd;
+            memset(&upd, 0, sizeof(upd));
+            upd.job_id = htonl(aj->job_id);
+            upd.state = (JobState)JOB_STATE_CANCELLED;
+            upd.exit_code = 0;
+            upd.term_signal = htonl(SIGKILL);
+            upd.peak_ram_mb = htonl(aj->peak_ram_mb);
+            snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Cancelled by user");
+
+            send_msg(ctx->sock_fd, MSG_WORKER_JOB_STATUS_UPDATE, STATUS_OK, &upd, sizeof(upd));
+
+            log_line(tag, "Job %d cancelled on worker. Diagnosis: %s",
+                     aj->job_id, upd.diagnosis);
+
+            /* Clean up /tmp/osn_job_<JobID> after final report (Section 5A) */
+            cleanup_job_directory(aj->job_id);
+
+            aj->is_running = false;
+            jm->count--;
+            return 0;
+        }
+    }
+
+    log_line(tag, "Cannot cancel Job %d: job not found or not running.", job_id);
+    return -1;
+}
+
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
     time_t now = time(NULL);
     char tag[32];

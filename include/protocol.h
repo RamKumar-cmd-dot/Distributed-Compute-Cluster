@@ -198,6 +198,13 @@ typedef struct {
     bool follow;
 } __attribute__((packed)) JobLogsReqPayload;
 
+/* Job Cancellation / Kill (Client -> Scheduler or Scheduler -> Worker) */
+typedef struct {
+    int job_id;
+} __attribute__((packed)) JobCancelReqPayload;
+
+typedef JobCancelReqPayload JobKillPayload;
+
 /* Job Status Update (Worker -> Scheduler) */
 typedef struct {
     int job_id;

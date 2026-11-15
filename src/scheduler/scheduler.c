@@ -621,6 +621,9 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
         if (job->state == JOB_STATE_COMPLETED) {
             log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (exit code 0)", job->id);
             snprintf(evt, sizeof(evt), "[Event] Job %d COMPLETED successfully.", job->id);
+        } else if (job->state == JOB_STATE_CANCELLED) {
+            log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (requested by %s)", job->id, job->user);
+            snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", job->id, job->user);
         } else {
             log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Diagnosis: %s)",
                      job->id, job->diagnosis[0] ? job->diagnosis : "exit non-zero");
@@ -1035,6 +1038,64 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                     int ret = scheduler_get_job_status(ctx, jid, &jresp);
                     uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_NOT_FOUND;
                     send_msg(sock_fd, MSG_JOB_STATUS_RESP, status, &jresp, sizeof(jresp));
+                }
+                break;
+            }
+            case MSG_CANCEL_REQ: {
+                if (payload && hdr.payload_len >= sizeof(JobCancelReqPayload)) {
+                    JobCancelReqPayload *creq = (JobCancelReqPayload *)payload;
+                    int jid = ntohl(creq->job_id);
+                    if (jid <= 0) jid = creq->job_id;
+
+                    pthread_mutex_lock(&ctx->queue_lock);
+                    JobInfo *j = scheduler_find_job(ctx, jid);
+                    if (!j) {
+                        pthread_mutex_unlock(&ctx->queue_lock);
+                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_ERR_NOT_FOUND, NULL, 0);
+                        break;
+                    }
+
+                    if (j->state == JOB_STATE_COMPLETED || j->state == JOB_STATE_FAILED ||
+                        j->state == JOB_STATE_FAILED_PERMANENT || j->state == JOB_STATE_CANCELLED) {
+                        pthread_mutex_unlock(&ctx->queue_lock);
+                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_ERR_INVALID_REQ, NULL, 0);
+                        break;
+                    }
+
+                    if (j->state == JOB_STATE_QUEUED || j->state == JOB_STATE_WAITING) {
+                        j->state = JOB_STATE_CANCELLED;
+                        snprintf(j->diagnosis, sizeof(j->diagnosis), "Cancelled by user");
+                        j->end_time = time(NULL);
+                        log_line("SCHEDULER", "Job %d %s -> CANCELLED (requested by %s)",
+                                 j->id, (j->state == JOB_STATE_QUEUED ? "QUEUED" : "WAITING"), username);
+                        char evt[512];
+                        snprintf(evt, sizeof(evt), "[Event] Job %d %s -> CANCELLED (requested by %s).",
+                                 j->id, (j->state == JOB_STATE_QUEUED ? "QUEUED" : "WAITING"), username);
+                        scheduler_broadcast_event_to_user(ctx, j->user, j->id, evt);
+                        pthread_mutex_unlock(&ctx->queue_lock);
+                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
+                        break;
+                    }
+
+                    if (j->state == JOB_STATE_RUNNING) {
+                        int wid = j->assigned_worker_id;
+                        pthread_mutex_unlock(&ctx->queue_lock);
+
+                        pthread_mutex_lock(&ctx->workers_lock);
+                        WorkerInfo *w = scheduler_find_worker_by_id(ctx, wid);
+                        if (w && w->sock_fd >= 0) {
+                            JobCancelReqPayload kpay;
+                            kpay.job_id = htonl(jid);
+                            send_msg(w->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kpay, sizeof(kpay));
+                            log_line("SCHEDULER", "Sent MSG_WORKER_JOB_KILL for Job %d to Worker %d", jid, wid);
+                        }
+                        pthread_mutex_unlock(&ctx->workers_lock);
+                        send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
+                        break;
+                    }
+
+                    pthread_mutex_unlock(&ctx->queue_lock);
+                    send_msg(sock_fd, MSG_CANCEL_RESP, STATUS_OK, NULL, 0);
                 }
                 break;
             }
