@@ -430,6 +430,7 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
 
         if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {
             if (resp->diagnosis[0] != '\0') {
+                printf("[ERROR] Job %d Failed. Diagnosis: %s\n", jid, resp->diagnosis);
                 printf("[Job %d] Diagnosis: %s\n", jid, resp->diagnosis);
             }
         }

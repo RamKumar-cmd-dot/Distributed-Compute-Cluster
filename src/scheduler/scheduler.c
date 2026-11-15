@@ -653,7 +653,13 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
         scheduler_broadcast_event_to_user(ctx, username, job_id, evt);
     }
 
-    log_line("SCHEDULER", "Job %d CANCELLED by %s.", job_id, username ? username : job_owner);
+    if (worker_to_kill > 0) {
+        log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",
+                 job_id, username ? username : job_owner);
+    } else {
+        log_line("SCHEDULER", "Job %d QUEUED -> CANCELLED (requested by %s)",
+                 job_id, username ? username : job_owner);
+    }
 
     /* Trigger scheduling to run any pending queued jobs */
     scheduler_trigger_scheduling(ctx);
