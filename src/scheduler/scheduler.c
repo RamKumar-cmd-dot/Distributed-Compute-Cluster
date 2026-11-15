@@ -606,7 +606,11 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     }
 
     if (job) {
-        job->state = update->state;
+        JobState st = update->state;
+        if (st < JOB_STATE_WAITING || st > JOB_STATE_FAILED_PERMANENT) {
+            st = (JobState)ntohl(update->state);
+        }
+        job->state = st;
         job->exit_code = ntohl(update->exit_code);
         job->term_signal = ntohl(update->term_signal);
         job->peak_ram_mb = ntohl(update->peak_ram_mb);
@@ -630,6 +634,29 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     pthread_cond_signal(&ctx->schedule_cond);
     pthread_mutex_unlock(&ctx->queue_lock);
     pthread_mutex_unlock(&ctx->workers_lock);
+}
+
+/* Tiebreaker comparator (Section 4D / Section 18) */
+static bool worker_is_better(const WorkerInfo *a, const WorkerInfo *b) {
+    if (!b) return true;
+    if (!a) return false;
+
+    /* (a) Idle (0 running jobs) over busy */
+    bool a_idle = (a->running_jobs == 0);
+    bool b_idle = (b->running_jobs == 0);
+    if (a_idle && !b_idle) return true;
+    if (!a_idle && b_idle) return false;
+
+    /* (b) Lowest CPU load */
+    if (a->cpu_load < b->cpu_load) return true;
+    if (a->cpu_load > b->cpu_load) return false;
+
+    /* (c) Fewest running jobs */
+    if (a->running_jobs < b->running_jobs) return true;
+    if (a->running_jobs > b->running_jobs) return false;
+
+    /* (d) Lower ID for determinism */
+    return a->id < b->id;
 }
 
 /* Scheduling Pass (Section 4B & Section 18) */
@@ -708,54 +735,28 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             if (wi->ram_free_mb < job->ram_req_mb) continue;
             if (wi->gpu_free < job->gpu_req) continue;
 
-            if (!best) {
-                best = wi;
-                continue;
-            }
-
-            /* Tiebreaker order (Section 4D / 18):
-             * (a) Idle (0 running jobs) over busy
-             * (b) Lowest CPU load
-             * (c) Fewest running jobs
-             */
-            bool wi_idle = (wi->running_jobs == 0);
-            bool best_idle = (best->running_jobs == 0);
-            if (wi_idle && !best_idle) {
+            if (!best || worker_is_better(wi, best)) {
                 runner_up = best;
                 best = wi;
-                snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
-            } else if (!wi_idle && best_idle) {
-                if (!runner_up) {
-                    runner_up = wi;
-                    snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
-                }
-            } else {
-                if (wi->cpu_load < best->cpu_load) {
-                    runner_up = best;
-                    best = wi;
-                    snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
-                             runner_up->id, best->cpu_load, runner_up->cpu_load);
-                } else if (wi->cpu_load > best->cpu_load) {
-                    if (!runner_up) {
-                        runner_up = wi;
-                        snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
-                                 runner_up->id, best->cpu_load, runner_up->cpu_load);
-                    }
-                } else {
-                    if (wi->running_jobs < best->running_jobs) {
-                        runner_up = best;
-                        best = wi;
-                        snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
-                                 runner_up->id, best->running_jobs, runner_up->running_jobs);
-                    } else {
-                        if (!runner_up) {
-                            runner_up = wi;
-                            snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
-                                     runner_up->id, best->running_jobs, runner_up->running_jobs);
-                        }
-                    }
-                }
+            } else if (!runner_up || worker_is_better(wi, runner_up)) {
+                runner_up = wi;
             }
+        }
+
+        if (best && runner_up) {
+            if (best->running_jobs == 0 && runner_up->running_jobs > 0) {
+                snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
+            } else if (best->cpu_load != runner_up->cpu_load) {
+                snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
+                         runner_up->id, best->cpu_load, runner_up->cpu_load);
+            } else if (best->running_jobs != runner_up->running_jobs) {
+                snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
+                         runner_up->id, best->running_jobs, runner_up->running_jobs);
+            } else {
+                snprintf(reason, sizeof(reason), "chosen over %d", runner_up->id);
+            }
+        } else if (best) {
+            snprintf(reason, sizeof(reason), "only qualifying worker");
         }
 
         if (best) {
@@ -784,7 +785,12 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
 
             char evt[128];
-            snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING on Worker %d.", job->id, best->id);
+            if (job->attempts > 0) {
+                snprintf(evt, sizeof(evt), "[Event] Job %d (attempt %d) RUNNING on Worker %d.",
+                         job->id, job->attempts + 1, best->id);
+            } else {
+                snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING on Worker %d.", job->id, best->id);
+            }
             scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
         } else {
             /* No worker qualified for this job */
