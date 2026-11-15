@@ -209,11 +209,30 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
         return;
     }
 
-    char binary_path[MAX_PATH_LEN] = {0};
-    strncpy(binary_path, tokens[1], sizeof(binary_path) - 1);
-    if (binary_path[0] == '-') {
+    int flag_start = num_tokens;
+    for (int i = 1; i < num_tokens; i++) {
+        if (tokens[i][0] == '-') {
+            flag_start = i;
+            break;
+        }
+    }
+
+    if (flag_start <= 1) {
         printf("[Client] Error: First argument must be binary path, not a flag.\n");
         return;
+    }
+
+    char binary_path[MAX_PATH_LEN] = {0};
+    size_t cur_len = 0;
+    for (int i = 1; i < flag_start; i++) {
+        size_t tlen = strlen(tokens[i]);
+        if (cur_len + tlen + 2 < sizeof(binary_path)) {
+            if (cur_len > 0) {
+                binary_path[cur_len++] = ' ';
+            }
+            strcpy(binary_path + cur_len, tokens[i]);
+            cur_len += tlen;
+        }
     }
 
     int cores = 0;
@@ -227,7 +246,7 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     int depends_on[MAX_DEPENDENCIES];
     int num_deps = 0;
 
-    for (int i = 2; i < num_tokens; i++) {
+    for (int i = flag_start; i < num_tokens; i++) {
         if (strcmp(tokens[i], "-cores") == 0 && i + 1 < num_tokens) {
             cores = atoi(tokens[++i]);
         } else if (strcmp(tokens[i], "-ram") == 0 && i + 1 < num_tokens) {
