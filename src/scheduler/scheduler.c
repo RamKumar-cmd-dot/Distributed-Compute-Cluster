@@ -506,6 +506,82 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
         return STATUS_ERR_QUEUE_FULL;
     }
 
+    int group_id = (int)ntohl(req->group_id);
+    if (group_id <= 0 && (int)req->group_id > 0) group_id = req->group_id;
+    if (group_id < 0) group_id = 0;
+
+    int raw_deps_count = (int)ntohl(req->num_dependencies);
+    if (raw_deps_count < 0 || raw_deps_count > MAX_DEPENDENCIES) {
+        if (req->num_dependencies > 0 && req->num_dependencies <= MAX_DEPENDENCIES)
+            raw_deps_count = req->num_dependencies;
+        else
+            raw_deps_count = 0;
+    }
+
+    int resolved_deps[MAX_DEPENDENCIES];
+    int num_resolved = 0;
+
+    /* Validate and resolve dependencies at submit time (Section 8) */
+    for (int i = 0; i < raw_deps_count; i++) {
+        int dep_val = (int)ntohl(req->depends_on[i]);
+        if (dep_val == 0 && (int)req->depends_on[i] != 0) dep_val = req->depends_on[i];
+
+        if (dep_val < 0) {
+            /* Group dependency: g(-dep_val) */
+            int gid = -dep_val;
+            int found_in_group = 0;
+            for (int k = 0; k < ctx->queue_count; k++) {
+                if (ctx->queue[k].group_id == gid) {
+                    found_in_group++;
+                    int gjid = ctx->queue[k].id;
+                    bool already_has = false;
+                    for (int r = 0; r < num_resolved; r++) {
+                        if (resolved_deps[r] == gjid) {
+                            already_has = true;
+                            break;
+                        }
+                    }
+                    if (!already_has && num_resolved < MAX_DEPENDENCIES) {
+                        resolved_deps[num_resolved++] = gjid;
+                    }
+                }
+            }
+            if (found_in_group == 0) {
+                pthread_mutex_unlock(&ctx->queue_lock);
+                if (resp_out) {
+                    resp_out->job_id = htonl(-1);
+                    resp_out->is_cron = false;
+                    resp_out->is_waiting = false;
+                    snprintf(resp_out->message, sizeof(resp_out->message), "Dependency group g%d does not exist", gid);
+                }
+                return STATUS_ERR_INVALID_REQ;
+            }
+        } else if (dep_val > 0) {
+            /* Specific job dependency: dep_val */
+            JobInfo *dep_job = scheduler_find_job(ctx, dep_val);
+            if (!dep_job) {
+                pthread_mutex_unlock(&ctx->queue_lock);
+                if (resp_out) {
+                    resp_out->job_id = htonl(-1);
+                    resp_out->is_cron = false;
+                    resp_out->is_waiting = false;
+                    snprintf(resp_out->message, sizeof(resp_out->message), "Dependency Job %d does not exist", dep_val);
+                }
+                return STATUS_ERR_INVALID_REQ;
+            }
+            bool already_has = false;
+            for (int r = 0; r < num_resolved; r++) {
+                if (resolved_deps[r] == dep_val) {
+                    already_has = true;
+                    break;
+                }
+            }
+            if (!already_has && num_resolved < MAX_DEPENDENCIES) {
+                resolved_deps[num_resolved++] = dep_val;
+            }
+        }
+    }
+
     int id = ctx->next_job_id++;
     int slot = ctx->queue_count++;
     JobInfo *j = &ctx->queue[slot];
@@ -543,20 +619,76 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
     j->effective_prio = prio;
     j->gpu_req = gpu;
     j->is_preemptible = req->is_preemptible;
-    j->group_id = req->group_id;
-    j->state = JOB_STATE_QUEUED;
+    j->group_id = group_id;
+    j->num_dependencies = num_resolved;
+    for (int i = 0; i < num_resolved; i++) {
+        j->depends_on[i] = resolved_deps[i];
+    }
     j->assigned_worker_id = 0;
     j->attempts = 0;
     j->submit_time = time(NULL);
-    j->queued_time = time(NULL);
 
-    log_line("SCHEDULER", "Job %d SUBMITTED by %s", j->id, j->user);
+    /* Determine initial state based on dependencies */
+    bool any_dep_failed = false;
+    int failed_dep_id = 0;
+    bool all_deps_completed = true;
 
-    if (resp_out) {
-        resp_out->job_id = htonl(j->id);
-        resp_out->is_cron = false;
-        resp_out->is_waiting = false;
-        snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted.", j->id);
+    for (int i = 0; i < num_resolved; i++) {
+        JobInfo *dep = scheduler_find_job(ctx, resolved_deps[i]);
+        if (!dep || dep->state == JOB_STATE_FAILED || dep->state == JOB_STATE_FAILED_PERMANENT || dep->state == JOB_STATE_CANCELLED) {
+            any_dep_failed = true;
+            failed_dep_id = resolved_deps[i];
+            break;
+        }
+        if (dep->state != JOB_STATE_COMPLETED) {
+            all_deps_completed = false;
+        }
+    }
+
+    if (num_resolved == 0 || all_deps_completed) {
+        j->state = JOB_STATE_QUEUED;
+        j->queued_time = time(NULL);
+        if (num_resolved > 0) {
+            log_line("SCHEDULER", "Job %d SUBMITTED by %s (dependencies satisfied -> QUEUED)", j->id, j->user);
+        } else {
+            log_line("SCHEDULER", "Job %d SUBMITTED by %s", j->id, j->user);
+        }
+        if (resp_out) {
+            resp_out->job_id = htonl(j->id);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted.", j->id);
+        }
+    } else if (any_dep_failed) {
+        j->state = JOB_STATE_CANCELLED;
+        j->end_time = time(NULL);
+        snprintf(j->diagnosis, sizeof(j->diagnosis), "Dependency Job %d failed or cancelled", failed_dep_id);
+        log_line("SCHEDULER", "Job %d SUBMITTED by %s as CANCELLED (dependency Job %d failed)", j->id, j->user, failed_dep_id);
+        if (resp_out) {
+            resp_out->job_id = htonl(j->id);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted as CANCELLED (dependency Job %d failed)", j->id, failed_dep_id);
+        }
+    } else {
+        j->state = JOB_STATE_WAITING;
+        log_line("SCHEDULER", "Job %d SUBMITTED by %s (WAITING on dependencies)", j->id, j->user);
+        if (resp_out) {
+            resp_out->job_id = htonl(j->id);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = true;
+            if (num_resolved == 1) {
+                snprintf(resp_out->message, sizeof(resp_out->message), "WAITING on Job %d", resolved_deps[0]);
+            } else {
+                char list_buf[96] = "";
+                for (int d = 0; d < num_resolved && d < 6; d++) {
+                    char tmp[16];
+                    snprintf(tmp, sizeof(tmp), "%s%d", (d > 0 ? ", " : ""), resolved_deps[d]);
+                    strncat(list_buf, tmp, sizeof(list_buf) - strlen(list_buf) - 1);
+                }
+                snprintf(resp_out->message, sizeof(resp_out->message), "WAITING on Jobs %s", list_buf);
+            }
+        }
     }
 
     pthread_cond_signal(&ctx->schedule_cond);
