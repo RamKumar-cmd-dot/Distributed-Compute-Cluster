@@ -328,7 +328,16 @@ void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
             if (ctx->workers[i].state != WORKER_STATE_DEAD) {
                 if (ctx->workers[i].state == WORKER_STATE_DRAINING) {
                     ctx->workers[i].state = WORKER_STATE_DEAD;
-                    log_line("SCHEDULER", "Drained Worker %d disconnected cleanly.", worker_id);
+                    if (ctx->workers[i].running_jobs == 0) {
+                        log_line("SCHEDULER", "Drained Worker %d disconnected cleanly.", worker_id);
+                    } else {
+                        became_dead = true;
+                        log_line("SCHEDULER", "Worker %d -> DEAD (draining worker dropped connection with %d active jobs)",
+                                 worker_id, ctx->workers[i].running_jobs);
+                        char evt[128];
+                        snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d DEAD.", worker_id);
+                        scheduler_broadcast_event(ctx, 0, evt);
+                    }
                 } else {
                     ctx->workers[i].state = WORKER_STATE_DEAD;
                     became_dead = true;
