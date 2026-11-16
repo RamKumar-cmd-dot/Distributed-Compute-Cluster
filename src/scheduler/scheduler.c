@@ -326,12 +326,17 @@ void scheduler_remove_worker(SchedulerContext *ctx, int worker_id) {
                 ctx->workers[i].sock_fd = -1;
             }
             if (ctx->workers[i].state != WORKER_STATE_DEAD) {
-                ctx->workers[i].state = WORKER_STATE_DEAD;
-                became_dead = true;
-                log_line("SCHEDULER", "Worker %d -> DEAD (connection dropped)", worker_id);
-                char evt[128];
-                snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d DEAD.", worker_id);
-                scheduler_broadcast_event(ctx, 0, evt);
+                if (ctx->workers[i].state == WORKER_STATE_DRAINING) {
+                    ctx->workers[i].state = WORKER_STATE_DEAD;
+                    log_line("SCHEDULER", "Drained Worker %d disconnected cleanly.", worker_id);
+                } else {
+                    ctx->workers[i].state = WORKER_STATE_DEAD;
+                    became_dead = true;
+                    log_line("SCHEDULER", "Worker %d -> DEAD (connection dropped)", worker_id);
+                    char evt[128];
+                    snprintf(evt, sizeof(evt), "[Event] WARNING: Worker %d DEAD.", worker_id);
+                    scheduler_broadcast_event(ctx, 0, evt);
+                }
             }
             break;
         }

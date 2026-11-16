@@ -105,6 +105,12 @@ static void run_worker_loop(WorkerContext *ctx) {
     struct pollfd pfd[2];
     time_t last_heartbeat = time(NULL);
     bool drain_notified = false;
+    bool stdin_open = true;
+
+    if (isatty(STDIN_FILENO)) {
+        printf("worker> ");
+        fflush(stdout);
+    }
 
     while (ctx->running) {
         if (ctx->draining) {
@@ -114,6 +120,7 @@ static void run_worker_loop(WorkerContext *ctx) {
                 drain_notified = true;
             }
             if (job_manager_active_count(&g_job_mgr) == 0) {
+                usleep(50000); /* Ensure drain notification is flushed over TCP */
                 log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
@@ -129,7 +136,7 @@ static void run_worker_loop(WorkerContext *ctx) {
         pfd[0].events = POLLIN;
         pfd[0].revents = 0;
 
-        pfd[1].fd = STDIN_FILENO;
+        pfd[1].fd = stdin_open ? STDIN_FILENO : -1;
         pfd[1].events = POLLIN;
         pfd[1].revents = 0;
 
@@ -140,14 +147,26 @@ static void run_worker_loop(WorkerContext *ctx) {
         }
 
         /* Check stdin for admin commands like "drain" */
-        if (pfd[1].revents & POLLIN) {
+        if (stdin_open && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[128];
             if (fgets(line, sizeof(line), stdin)) {
-                line[strcspn(line, "\r\n")] = 0;
-                if (strcmp(line, "drain") == 0) {
-                    ctx->draining = true;
-                    continue;
+                /* Strip trailing whitespace/newlines */
+                size_t len = strlen(line);
+                while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
+                    line[--len] = '\0';
                 }
+                char *cmd = line;
+                while (*cmd == ' ' || *cmd == '\t') cmd++;
+
+                if (strcmp(cmd, "drain") == 0) {
+                    ctx->draining = true;
+                }
+                if (isatty(STDIN_FILENO) && !ctx->draining) {
+                    printf("worker> ");
+                    fflush(stdout);
+                }
+            } else {
+                stdin_open = false;
             }
         }
 
