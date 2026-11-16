@@ -51,15 +51,29 @@ static int login_test_client(int tcp_port, const char *username) {
     return fd;
 }
 
-/* Helper: Assert next client event matches substring */
+/* Helper: Assert next client event matches substring, ignoring incidental heartbeat warnings */
 static void assert_client_event(int client_fd, const char *expected_substring) {
     MsgHeader hdr;
     void *p = NULL;
-    assert(recv_msg(client_fd, &hdr, &p) > 0);
-    assert(hdr.msg_type == MSG_EVENT_PUSH);
-    EventPushPayload *ep = (EventPushPayload *)p;
-    assert(strstr(ep->event_text, expected_substring) != NULL);
-    if (p) free(p);
+    while (recv_msg(client_fd, &hdr, &p) > 0) {
+        assert(hdr.msg_type == MSG_EVENT_PUSH);
+        EventPushPayload *ep = (EventPushPayload *)p;
+        if (strstr(ep->event_text, expected_substring) != NULL) {
+            free(p);
+            return;
+        }
+        if (strstr(ep->event_text, "WARNING: Worker") != NULL &&
+            strstr(expected_substring, "WARNING: Worker") == NULL) {
+            /* Background warning event, skip and look for targeted event */
+            free(p);
+            continue;
+        }
+        fprintf(stderr, "Unexpected event received: '%s', expected substring: '%s'\n",
+                ep->event_text, expected_substring);
+        assert(strstr(ep->event_text, expected_substring) != NULL);
+        free(p);
+    }
+    assert(false);
 }
 
 /* Helper: Submit a test job */
