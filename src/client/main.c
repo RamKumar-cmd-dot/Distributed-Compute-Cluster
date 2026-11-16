@@ -205,7 +205,7 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     }
 
     if (num_tokens < 2) {
-        printf("[Client] Usage: submit <binary> -cores <num> -ram <MB> -time <sec> -prio <1-3> [-gpu <num>]\n");
+        printf("[Client] Usage: submit <binary> -cores <num> -ram <MB> -time <sec> -prio <1-3> [-gpu <num>] [-group <id>] [-depends-on <id1,id2,g3,...>]\n");
         return;
     }
 
@@ -261,6 +261,10 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
             is_preemptible = true;
         } else if (strcmp(tokens[i], "-group") == 0 && i + 1 < num_tokens) {
             group_id = atoi(tokens[++i]);
+            if (group_id <= 0) {
+                printf("[Client] Error: -group <id> must be a positive integer.\n");
+                return;
+            }
         } else if (strcmp(tokens[i], "-every") == 0 && i + 1 < num_tokens) {
             cron_interval = atoi(tokens[++i]);
         } else if (strcmp(tokens[i], "-depends-on") == 0 && i + 1 < num_tokens) {
@@ -269,9 +273,19 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
             char *d_tok = strtok_r(dep_str, ",", &d_save);
             while (d_tok && num_deps < MAX_DEPENDENCIES) {
                 if (d_tok[0] == 'g') {
-                    depends_on[num_deps++] = atoi(d_tok + 1);
+                    int gid = atoi(d_tok + 1);
+                    if (gid <= 0) {
+                        printf("[Client] Error: Invalid group dependency '%s'. Must be g<positive integer>.\n", d_tok);
+                        return;
+                    }
+                    depends_on[num_deps++] = -gid;
                 } else {
-                    depends_on[num_deps++] = atoi(d_tok);
+                    int jid = atoi(d_tok);
+                    if (jid <= 0) {
+                        printf("[Client] Error: Invalid job dependency '%s'. Must be positive integer.\n", d_tok);
+                        return;
+                    }
+                    depends_on[num_deps++] = jid;
                 }
                 d_tok = strtok_r(NULL, ",", &d_save);
             }
@@ -339,7 +353,11 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
         if (jid <= 0) jid = resp->job_id;
 
         if (resp->is_waiting) {
-            printf("[Client] Job submitted (WAITING on dependencies).\n");
+            if (resp->message[0] != '\0') {
+                printf("[Client] Job submitted (%s).\n", resp->message);
+            } else {
+                printf("[Client] Job submitted (WAITING on dependencies).\n");
+            }
             printf("[Client] Job ID assigned: %d\n", jid);
         } else if (resp->is_cron) {
             printf("[Client] Cron template registered. Template ID: %d\n", jid);
