@@ -31,6 +31,8 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	./tests/test_member_a_day5
 	$(CC) $(CFLAGS) tests/test_member_a_day6.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day6 $(LDFLAGS)
 	./tests/test_member_a_day6
+	$(CC) $(CFLAGS) tests/test_member_a_day8.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day8 $(LDFLAGS)
+	./tests/test_member_a_day8
 	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
 	./tests/test_worker_sandbox
 	$(CC) $(CFLAGS) tests/test_worker_output_tail.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_output_tail $(LDFLAGS)
@@ -77,4 +79,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_member_a_day5 tests/test_member_a_day6 tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_member_a_day5 tests/test_member_a_day6 tests/test_member_a_day8 tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain
