@@ -52,6 +52,12 @@ typedef struct {
     uint32_t job_log_lens[MAX_JOB_QUEUE];
     LogSubscriber log_subscribers[MAX_CLIENTS];
     int num_log_subscribers;
+
+    /* Fair-share & synchronization state */
+    uint64_t schedule_epoch;
+    pthread_mutex_t conn_threads_lock;
+    pthread_cond_t conn_threads_cond;
+    int active_conn_threads;
 } SchedulerContext;
 
 /* Core scheduler API */

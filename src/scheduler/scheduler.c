@@ -51,12 +51,16 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     ctx->listen_fd = -1;
     ctx->next_worker_id = 1001; /* Worker IDs start at 1001 per spec Section 2B */
     ctx->next_job_id = 1;
+    ctx->schedule_epoch = 1;
 
     pthread_mutex_init(&ctx->workers_lock, NULL);
     pthread_mutex_init(&ctx->clients_lock, NULL);
     pthread_mutex_init(&ctx->queue_lock, NULL);
     pthread_mutex_init(&ctx->logs_lock, NULL);
     pthread_cond_init(&ctx->schedule_cond, NULL);
+    pthread_mutex_init(&ctx->conn_threads_lock, NULL);
+    pthread_cond_init(&ctx->conn_threads_cond, NULL);
+    ctx->active_conn_threads = 0;
 
     memset(ctx->job_logs, 0, sizeof(ctx->job_logs));
     memset(ctx->job_log_lens, 0, sizeof(ctx->job_log_lens));
@@ -109,19 +113,13 @@ void scheduler_stop(SchedulerContext *ctx) {
         ctx->listen_fd = -1;
     }
 
-    /* Wake scheduler engine thread and join */
-    pthread_mutex_lock(&ctx->queue_lock);
-    pthread_cond_broadcast(&ctx->schedule_cond);
-    pthread_mutex_unlock(&ctx->queue_lock);
-
-    pthread_join(ctx->listener_thread, NULL);
-    pthread_join(ctx->scheduler_thread, NULL);
-
-    /* Close all active client connections */
+    /* Close all active client connections to unblock worker/client threads */
     pthread_mutex_lock(&ctx->clients_lock);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (ctx->clients[i].active && ctx->clients[i].sock_fd >= 0) {
+            shutdown(ctx->clients[i].sock_fd, SHUT_RDWR);
             close(ctx->clients[i].sock_fd);
+            ctx->clients[i].sock_fd = -1;
             ctx->clients[i].active = false;
         }
     }
@@ -131,11 +129,27 @@ void scheduler_stop(SchedulerContext *ctx) {
     pthread_mutex_lock(&ctx->workers_lock);
     for (int i = 0; i < ctx->num_workers; i++) {
         if (ctx->workers[i].sock_fd >= 0) {
+            shutdown(ctx->workers[i].sock_fd, SHUT_RDWR);
             close(ctx->workers[i].sock_fd);
             ctx->workers[i].sock_fd = -1;
         }
     }
     pthread_mutex_unlock(&ctx->workers_lock);
+
+    /* Wake scheduler engine thread and join */
+    pthread_mutex_lock(&ctx->queue_lock);
+    pthread_cond_broadcast(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
+
+    pthread_join(ctx->listener_thread, NULL);
+    pthread_join(ctx->scheduler_thread, NULL);
+
+    /* Wait for all connection handler threads to exit */
+    pthread_mutex_lock(&ctx->conn_threads_lock);
+    while (ctx->active_conn_threads > 0) {
+        pthread_cond_wait(&ctx->conn_threads_cond, &ctx->conn_threads_lock);
+    }
+    pthread_mutex_unlock(&ctx->conn_threads_lock);
 }
 
 void scheduler_destroy(SchedulerContext *ctx) {
@@ -144,6 +158,8 @@ void scheduler_destroy(SchedulerContext *ctx) {
     pthread_mutex_destroy(&ctx->clients_lock);
     pthread_mutex_destroy(&ctx->queue_lock);
     pthread_cond_destroy(&ctx->schedule_cond);
+    pthread_mutex_destroy(&ctx->conn_threads_lock);
+    pthread_cond_destroy(&ctx->conn_threads_cond);
 
     pthread_mutex_lock(&ctx->logs_lock);
     for (int i = 0; i < MAX_JOB_QUEUE; i++) {
@@ -159,6 +175,7 @@ void scheduler_destroy(SchedulerContext *ctx) {
 void scheduler_trigger_scheduling(SchedulerContext *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->queue_lock);
+    ctx->schedule_epoch++;
     pthread_cond_signal(&ctx->schedule_cond);
     pthread_mutex_unlock(&ctx->queue_lock);
 }
@@ -960,6 +977,7 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
         scheduler_check_dependencies_on_job_transition(ctx, job->id, job->state);
     }
 
+    ctx->schedule_epoch++;
     pthread_cond_signal(&ctx->schedule_cond);
     pthread_mutex_unlock(&ctx->queue_lock);
     pthread_mutex_unlock(&ctx->workers_lock);
@@ -988,7 +1006,19 @@ static bool worker_is_better(const WorkerInfo *a, const WorkerInfo *b) {
     return a->id < b->id;
 }
 
-/* Scheduling Pass (Section 4B & Section 18) */
+/* Returns the total cores held by all RUNNING jobs of a given user (Section 11) */
+static int get_user_running_cores(const SchedulerContext *ctx, const char *username) {
+    if (!ctx || !username) return 0;
+    int cores = 0;
+    for (int j = 0; j < ctx->queue_count; j++) {
+        if (ctx->queue[j].state == JOB_STATE_RUNNING && strcmp(ctx->queue[j].user, username) == 0) {
+            cores += ctx->queue[j].cores_req;
+        }
+    }
+    return cores;
+}
+
+/* Scheduling Pass (Section 4B, Section 11 & Section 18) */
 static void run_scheduling_pass(SchedulerContext *ctx) {
     pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
@@ -1049,10 +1079,78 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
         }
     }
 
-    /* 3. Match and Choose workers for each queued job */
+    /* Total cluster cores across all non-DEAD workers (Section 11 & Section 18) */
+    int cluster_total_cores = 0;
+    for (int w = 0; w < ctx->num_workers; w++) {
+        if (ctx->workers[w].state != WORKER_STATE_DEAD) {
+            cluster_total_cores += ctx->workers[w].cores_total;
+        }
+    }
+
+    /* Track skips logged in this epoch to avoid duplicates on idle ticks */
+    static uint64_t last_logged_epoch = 0;
+    static int logged_pairs_count = 0;
+    static struct { int skipped; int favored; } logged_pairs[MAX_JOB_QUEUE];
+
+    if (ctx->schedule_epoch != last_logged_epoch) {
+        last_logged_epoch = ctx->schedule_epoch;
+        logged_pairs_count = 0;
+    }
+
+    /* 3. For each job in that order (Section 18) */
     for (int i = 0; i < num_queued; i++) {
         JobInfo *job = &ctx->queue[queued_indices[i]];
 
+        /* Step 1: Preempted-job hold (Section 10 / Section 18) */
+        if (job->held_by_preemption) {
+            continue;
+        }
+
+        /* Step 2: User quota check (Section 11 / Section 18)
+         * If this user holds > 50% of the cluster's total cores and another user,
+         * who isn't over quota, has a QUEUED job, skip this job.
+         */
+        if (cluster_total_cores > 0) {
+            int user_cores = get_user_running_cores(ctx, job->user);
+            if (user_cores * 2 > cluster_total_cores) {
+                JobInfo *favored = NULL;
+                for (int k = i + 1; k < num_queued; k++) {
+                    JobInfo *cand = &ctx->queue[queued_indices[k]];
+                    if (cand->state != JOB_STATE_QUEUED) continue;
+                    if (strcmp(cand->user, job->user) != 0) {
+                        int cand_cores = get_user_running_cores(ctx, cand->user);
+                        if (cand_cores * 2 <= cluster_total_cores) {
+                            favored = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (favored) {
+                    bool already_logged = false;
+                    for (int lp = 0; lp < logged_pairs_count; lp++) {
+                        if (logged_pairs[lp].skipped == job->id && logged_pairs[lp].favored == favored->id) {
+                            already_logged = true;
+                            break;
+                        }
+                    }
+                    if (!already_logged) {
+                        log_line("SCHEDULER", "Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)",
+                                 job->id, job->user, favored->id, favored->user);
+                        if (logged_pairs_count < MAX_JOB_QUEUE) {
+                            logged_pairs[logged_pairs_count].skipped = job->id;
+                            logged_pairs[logged_pairs_count].favored = favored->id;
+                            logged_pairs_count++;
+                        }
+                    }
+                    continue; /* Move on to next job */
+                }
+            }
+        }
+
+        /* Step 3: Resource match (step 2 of the pass).
+         * Find workers that are ALIVE, have enough free cores, RAM and GPUs, and aren't DRAINING.
+         */
         WorkerInfo *best = NULL;
         WorkerInfo *runner_up = NULL;
         char reason[128] = "only qualifying worker";
@@ -1441,8 +1539,7 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
     (void)username;
 }
 
-static void *connection_handler_thread(void *arg) {
-    ConnArgs *args = (ConnArgs *)arg;
+static void run_connection_handler(ConnArgs *args) {
     SchedulerContext *ctx = args->ctx;
     int sock_fd = args->sock_fd;
     char client_ip[64];
@@ -1457,7 +1554,7 @@ static void *connection_handler_thread(void *arg) {
     if (res <= 0 || !payload) {
         if (payload) free(payload);
         close(sock_fd);
-        return NULL;
+        return;
     }
 
     if (hdr.msg_type == MSG_WORKER_REGISTER_REQ && hdr.payload_len >= sizeof(WorkerRegisterReqPayload)) {
@@ -1468,7 +1565,7 @@ static void *connection_handler_thread(void *arg) {
         if (worker_id < 0) {
             send_msg(sock_fd, MSG_WORKER_REGISTER_RESP, STATUS_ERR_GENERIC, NULL, 0);
             close(sock_fd);
-            return NULL;
+            return;
         }
 
         WorkerRegisterRespPayload resp;
@@ -1488,14 +1585,14 @@ static void *connection_handler_thread(void *arg) {
         if (!scheduler_validate_username(username)) {
             send_msg(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_ERR_AUTH, NULL, 0);
             close(sock_fd);
-            return NULL;
+            return;
         }
 
         int slot = scheduler_add_client(ctx, sock_fd, username);
         if (slot < 0) {
             send_msg(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_ERR_QUEUE_FULL, NULL, 0);
             close(sock_fd);
-            return NULL;
+            return;
         }
 
         LoginRespPayload lresp;
@@ -1509,6 +1606,24 @@ static void *connection_handler_thread(void *arg) {
         if (payload) free(payload);
         close(sock_fd);
     }
+}
+
+static void *connection_handler_thread(void *arg) {
+    ConnArgs *args = (ConnArgs *)arg;
+    SchedulerContext *ctx = args->ctx;
+
+    pthread_mutex_lock(&ctx->conn_threads_lock);
+    ctx->active_conn_threads++;
+    pthread_mutex_unlock(&ctx->conn_threads_lock);
+
+    run_connection_handler(args);
+
+    pthread_mutex_lock(&ctx->conn_threads_lock);
+    ctx->active_conn_threads--;
+    if (ctx->active_conn_threads == 0) {
+        pthread_cond_broadcast(&ctx->conn_threads_cond);
+    }
+    pthread_mutex_unlock(&ctx->conn_threads_lock);
 
     return NULL;
 }
