@@ -25,3 +25,4 @@
 /tests/test_worker_output_tail
 /tests/test_worker_heartbeat_telemetry
 /tests/test_worker_crash_and_cancel
+/tests/test_worker_drain
