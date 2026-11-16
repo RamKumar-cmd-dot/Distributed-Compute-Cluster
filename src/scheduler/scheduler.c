@@ -22,6 +22,7 @@ typedef struct {
 static void *connection_handler_thread(void *arg);
 static void *listener_thread_fn(void *arg);
 static void *scheduler_engine_thread_fn(void *arg);
+static void scheduler_check_dependencies_on_job_transition(SchedulerContext *ctx, int finished_job_id, JobState new_state);
 
 bool scheduler_validate_username(const char *name) {
     if (!name) return false;
@@ -300,6 +301,7 @@ static void scheduler_handle_worker_death(SchedulerContext *ctx, int worker_id) 
                 snprintf(evt, sizeof(evt), "[Event] Job %d FAILED_PERMANENT (exceeded %d retries).",
                          job->id, MAX_RETRY_ATTEMPTS);
                 scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
+                scheduler_check_dependencies_on_job_transition(ctx, job->id, JOB_STATE_FAILED_PERMANENT);
             } else {
                 job->state = JOB_STATE_QUEUED;
                 job->assigned_worker_id = 0;
@@ -374,6 +376,84 @@ JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id) {
         }
     }
     return NULL;
+}
+
+/* Helper to check and resolve dependencies when a job state changes (Section 8) */
+static void scheduler_check_dependencies_on_job_transition(SchedulerContext *ctx, int finished_job_id, JobState new_state) {
+    if (!ctx || finished_job_id <= 0) return;
+
+    if (new_state == JOB_STATE_COMPLETED) {
+        /* Check all WAITING jobs to see if all their dependencies are completed */
+        for (int i = 0; i < ctx->queue_count; i++) {
+            JobInfo *j = &ctx->queue[i];
+            if (j->state != JOB_STATE_WAITING) continue;
+
+            bool depends_on_finished = false;
+            for (int d = 0; d < j->num_dependencies; d++) {
+                if (j->depends_on[d] == finished_job_id) {
+                    depends_on_finished = true;
+                    break;
+                }
+            }
+            if (!depends_on_finished) continue;
+
+            bool all_completed = true;
+            for (int d = 0; d < j->num_dependencies; d++) {
+                int dep_id = j->depends_on[d];
+                JobInfo *dep = scheduler_find_job(ctx, dep_id);
+                if (!dep || dep->state != JOB_STATE_COMPLETED) {
+                    all_completed = false;
+                    break;
+                }
+            }
+
+            if (all_completed) {
+                j->state = JOB_STATE_QUEUED;
+                j->queued_time = time(NULL);
+                log_line("SCHEDULER", "Job %d moved from WAITING to QUEUED (dependency satisfied)", j->id);
+                char evt[256];
+                snprintf(evt, sizeof(evt), "[Event] Job %d moved from WAITING to QUEUED (dependency satisfied).", j->id);
+                scheduler_broadcast_event_to_user(ctx, j->user, j->id, evt);
+            }
+        }
+    } else if (new_state == JOB_STATE_FAILED || new_state == JOB_STATE_FAILED_PERMANENT || new_state == JOB_STATE_CANCELLED) {
+        /* Cascade cancel all WAITING jobs that depend on finished_job_id (Section 8) */
+        int to_cancel[MAX_JOB_QUEUE];
+        int num_to_cancel = 0;
+
+        for (int i = 0; i < ctx->queue_count; i++) {
+            JobInfo *j = &ctx->queue[i];
+            if (j->state != JOB_STATE_WAITING) continue;
+
+            for (int d = 0; d < j->num_dependencies; d++) {
+                if (j->depends_on[d] == finished_job_id) {
+                    to_cancel[num_to_cancel++] = j->id;
+                    break;
+                }
+            }
+        }
+
+        for (int k = 0; k < num_to_cancel; k++) {
+            int cid = to_cancel[k];
+            JobInfo *cj = scheduler_find_job(ctx, cid);
+            if (cj && cj->state == JOB_STATE_WAITING) {
+                cj->state = JOB_STATE_CANCELLED;
+                cj->end_time = time(NULL);
+                const char *reason = (new_state == JOB_STATE_CANCELLED) ? "cancelled" : "failed";
+                snprintf(cj->diagnosis, sizeof(cj->diagnosis), "Dependency Job %d %s", finished_job_id, reason);
+                log_line("SCHEDULER", "Job %d WAITING -> CANCELLED (dependency Job %d %s)",
+                         cj->id, finished_job_id, reason);
+                char evt[256];
+                snprintf(evt, sizeof(evt), "[Event] Job %d CANCELLED (dependency Job %d %s).",
+                         cj->id, finished_job_id, reason);
+                scheduler_broadcast_event_to_user(ctx, cj->user, cj->id, evt);
+                scheduler_notify_log_subscribers_eof(ctx, cj->id);
+
+                /* Recursively cascade down to jobs waiting on cj->id */
+                scheduler_check_dependencies_on_job_transition(ctx, cj->id, JOB_STATE_CANCELLED);
+            }
+        }
+    }
 }
 
 void scheduler_append_job_output(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len) {
@@ -638,6 +718,7 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
         if (!dep || dep->state == JOB_STATE_FAILED || dep->state == JOB_STATE_FAILED_PERMANENT || dep->state == JOB_STATE_CANCELLED) {
             any_dep_failed = true;
             failed_dep_id = resolved_deps[i];
+            all_deps_completed = false;
             break;
         }
         if (dep->state != JOB_STATE_COMPLETED) {
@@ -645,7 +726,21 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
         }
     }
 
-    if (num_resolved == 0 || all_deps_completed) {
+    if (any_dep_failed) {
+        j->state = JOB_STATE_CANCELLED;
+        j->end_time = time(NULL);
+        snprintf(j->diagnosis, sizeof(j->diagnosis), "Dependency Job %d failed", failed_dep_id);
+        log_line("SCHEDULER", "Job %d SUBMITTED by %s as CANCELLED (dependency Job %d failed)", j->id, j->user, failed_dep_id);
+        char evt[256];
+        snprintf(evt, sizeof(evt), "[Event] Job %d CANCELLED (dependency Job %d failed).", j->id, failed_dep_id);
+        scheduler_broadcast_event_to_user(ctx, j->user, j->id, evt);
+        if (resp_out) {
+            resp_out->job_id = htonl(j->id);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted as CANCELLED (dependency Job %d failed)", j->id, failed_dep_id);
+        }
+    } else if (num_resolved == 0 || all_deps_completed) {
         j->state = JOB_STATE_QUEUED;
         j->queued_time = time(NULL);
         if (num_resolved > 0) {
@@ -658,17 +753,6 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
             resp_out->is_cron = false;
             resp_out->is_waiting = false;
             snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted.", j->id);
-        }
-    } else if (any_dep_failed) {
-        j->state = JOB_STATE_CANCELLED;
-        j->end_time = time(NULL);
-        snprintf(j->diagnosis, sizeof(j->diagnosis), "Dependency Job %d failed or cancelled", failed_dep_id);
-        log_line("SCHEDULER", "Job %d SUBMITTED by %s as CANCELLED (dependency Job %d failed)", j->id, j->user, failed_dep_id);
-        if (resp_out) {
-            resp_out->job_id = htonl(j->id);
-            resp_out->is_cron = false;
-            resp_out->is_waiting = false;
-            snprintf(resp_out->message, sizeof(resp_out->message), "Job %d submitted as CANCELLED (dependency Job %d failed)", j->id, failed_dep_id);
         }
     } else {
         j->state = JOB_STATE_WAITING;
@@ -779,6 +863,8 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
         snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
     }
 
+    scheduler_check_dependencies_on_job_transition(ctx, job_id, JOB_STATE_CANCELLED);
+
     pthread_mutex_unlock(&ctx->queue_lock);
 
     /* Send MSG_WORKER_JOB_KILL to worker if running */
@@ -871,6 +957,7 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
         }
         scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
         scheduler_notify_log_subscribers_eof(ctx, job->id);
+        scheduler_check_dependencies_on_job_transition(ctx, job->id, job->state);
     }
 
     pthread_cond_signal(&ctx->schedule_cond);
@@ -1266,7 +1353,7 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                     JobSubmitRespPayload sresp;
                     memset(&sresp, 0, sizeof(sresp));
                     int ret = scheduler_submit_job(ctx, sreq, username, &sresp);
-                    uint16_t status = (ret == STATUS_OK) ? STATUS_OK : STATUS_ERR_QUEUE_FULL;
+                    uint16_t status = (uint16_t)ret;
                     send_msg(sock_fd, MSG_JOB_SUBMIT_RESP, status, &sresp, sizeof(sresp));
                 }
                 break;

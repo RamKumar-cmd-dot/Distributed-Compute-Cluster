@@ -451,6 +451,10 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
                 printf("[ERROR] Job %d Failed. Diagnosis: %s\n", jid, resp->diagnosis);
                 printf("[Job %d] Diagnosis: %s\n", jid, resp->diagnosis);
             }
+        } else if (st == JOB_STATE_CANCELLED) {
+            if (resp->diagnosis[0] != '\0') {
+                printf("[Job %d] Diagnosis: %s\n", jid, resp->diagnosis);
+            }
         }
     }
 
