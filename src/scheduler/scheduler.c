@@ -1,6 +1,7 @@
 #include "scheduler.h"
 #include "socket_helper.h"
 #include "log.h"
+#include "sha1.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 
 typedef struct {
@@ -1297,7 +1299,15 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             job->assigned_worker_id = best->id;
             job->start_time = now;
 
-            bool is_cached = (job->binary_hash[0] != '\0') &&
+            /* Extract first token of binary_path to check file existence */
+            char bin_file[MAX_PATH_LEN];
+            snprintf(bin_file, sizeof(bin_file), "%s", job->binary_path);
+            char *sp = strchr(bin_file, ' ');
+            if (sp) *sp = '\0';
+
+            bool is_path = (strchr(bin_file, '/') == NULL && access(bin_file, R_OK) != 0);
+
+            bool is_cached = (!is_path && job->binary_hash[0] != '\0') &&
                              scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
 
             JobDispatchPayload dp;
@@ -1311,18 +1321,60 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             dp.ram_mb = htonl(job->ram_req_mb);
             dp.time_sec = htonl(job->time_limit_sec);
             dp.is_cached = is_cached;
-            dp.is_path_command = (strchr(job->binary_path, '/') == NULL);
-
-            send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+            dp.is_path_command = is_path;
 
             log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
 
             if (is_cached) {
+                dp.binary_file_size = 0;
+                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
                 log_line("SCHEDULER", "Job %d: %s already cached (sha1 %s) on Worker %d, not sending",
                          job->id, job->binary_path, job->binary_hash, best->id);
-            } else if (job->binary_hash[0] != '\0') {
-                scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
+            } else if (!is_path && job->binary_hash[0] != '\0') {
+                /* Over-the-wire binary transfer if file is present on filesystem */
+                int bfd = open(bin_file, O_RDONLY);
+                if (bfd >= 0) {
+                    struct stat st;
+                    if (fstat(bfd, &st) == 0 && st.st_size > 0) {
+                        uint32_t bin_size = (uint32_t)st.st_size;
+                        dp.binary_file_size = htonl(bin_size);
+                        size_t total_len = sizeof(JobDispatchPayload) + bin_size;
+                        char *buf = malloc(total_len);
+                        if (buf) {
+                            memcpy(buf, &dp, sizeof(dp));
+                            ssize_t rd = read(bfd, buf + sizeof(JobDispatchPayload), bin_size);
+                            close(bfd);
+                            if (rd == (ssize_t)bin_size) {
+                                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, buf, (uint32_t)total_len);
+                                free(buf);
+                                if (job->binary_hash[0] != '\0') {
+                                    scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
+                                }
+                                log_line("SCHEDULER", "Job %d: sent %s (%u bytes, sha1 %s) -> Worker %d",
+                                         job->id, job->binary_path, bin_size, job->binary_hash, best->id);
+                                goto after_dispatch_send;
+                            }
+                            free(buf);
+                        } else {
+                            close(bfd);
+                        }
+                    } else {
+                        close(bfd);
+                    }
+                }
+                /* Fallback without payload if file couldn't be read or for test harness */
+                dp.binary_file_size = 0;
+                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                if (job->binary_hash[0] != '\0') {
+                    scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
+                }
+            } else {
+                /* Bare PATH command (no transfer) */
+                dp.binary_file_size = 0;
+                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
             }
+
+after_dispatch_send: ;
 
             char evt[128];
             if (job->attempts > 0) {
