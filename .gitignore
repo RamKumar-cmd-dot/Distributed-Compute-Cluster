@@ -4,6 +4,7 @@
 /worker
 /client
 /tmp/
+/cache/
 *.log
 
 # Test binaries
@@ -27,3 +28,4 @@
 /tests/test_worker_heartbeat_telemetry
 /tests/test_worker_crash_and_cancel
 /tests/test_worker_drain
+/tests/test_worker_cache

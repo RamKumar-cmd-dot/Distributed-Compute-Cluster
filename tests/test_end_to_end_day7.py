@@ -18,9 +18,9 @@ def run_e2e_day7_test():
 
     time.sleep(0.5)
 
-    print("[E2E Day 7] 2. Starting Worker 1 (4 cores, 2048 MB RAM, 1 GPU)...")
+    print("[E2E Day 7] 2. Starting Worker 1 (2 cores, 2048 MB RAM, 1 GPU)...")
     worker1_proc = subprocess.Popen(
-        ['./worker', '-cores', '4', '-ram', '2048', '-gpu', '1', '-discovery-port', str(disc_port)],
+        ['./worker', '-cores', '2', '-ram', '2048', '-gpu', '1', '-discovery-port', str(disc_port)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -29,9 +29,9 @@ def run_e2e_day7_test():
 
     time.sleep(0.5)
 
-    print("[E2E Day 7] 3. Starting Worker 2 (8 cores, 4096 MB RAM, 0 GPU)...")
+    print("[E2E Day 7] 3. Starting Worker 2 (4 cores, 4096 MB RAM, 0 GPU)...")
     worker2_proc = subprocess.Popen(
-        ['./worker', '-cores', '8', '-ram', '4096', '-discovery-port', str(disc_port)],
+        ['./worker', '-cores', '4', '-ram', '4096', '-discovery-port', str(disc_port)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -78,8 +78,8 @@ def run_e2e_day7_test():
     time.sleep(0.3)
 
     print("[E2E Day 7] 7. Testing graceful worker draining...")
-    # Submit a 3-second job that requires 6 cores (only Worker 2 has 8 cores, Worker 1 has 4)
-    client_proc.stdin.write("submit ./tests/sleeper 3 -cores 6 -ram 1024 -time 10 -prio 1\n")
+    # Submit a 3-second job that requires 3 cores (only Worker 2 has 4 cores, Worker 1 has 2)
+    client_proc.stdin.write("submit ./tests/sleeper 3 -cores 3 -ram 1024 -time 10 -prio 1\n")
     client_proc.stdin.flush()
     time.sleep(0.8)
 
