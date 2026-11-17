@@ -230,6 +230,27 @@ typedef struct {
     int job_id;
 } __attribute__((packed)) JobKillPayload;
 
+/* Worker Cache Miss (Worker -> Scheduler) */
+typedef struct {
+    int worker_id;
+    int job_id;
+    char binary_name[MAX_PATH_LEN];
+    char binary_hash[MAX_HASH_LEN];
+} __attribute__((packed)) WorkerCacheMissPayload;
+
+/* Worker Cache Report (Worker -> Scheduler) */
+typedef struct {
+    int worker_id;
+    int cached_count;
+    /* followed by cached_count * WorkerCacheEntry */
+} __attribute__((packed)) WorkerCacheReportPayload;
+
+typedef struct {
+    char binary_name[MAX_PATH_LEN];
+    char binary_hash[MAX_HASH_LEN];
+    uint32_t file_size;
+} __attribute__((packed)) WorkerCacheEntry;
+
 /* Node info item for cluster status */
 typedef struct {
     int id;

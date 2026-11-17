@@ -8,7 +8,7 @@ COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 SCHEDULER_SRCS = src/scheduler/main.c src/scheduler/scheduler.c
 SCHEDULER_OBJS = $(SCHEDULER_SRCS:.c=.o)
 
-WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/telemetry.c
+WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/telemetry.c src/worker/cache.c
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
