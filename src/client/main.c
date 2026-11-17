@@ -15,6 +15,7 @@
 #include "socket_helper.h"
 #include "discovery.h"
 #include "log.h"
+#include "sha1.h"
 
 static volatile sig_atomic_t g_got_sigint = 0;
 static volatile sig_atomic_t g_in_follow_mode = 0;
@@ -317,6 +318,16 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     memset(&req, 0, sizeof(req));
     snprintf(req.user, sizeof(req.user), "%s", username);
     snprintf(req.binary_path, sizeof(req.binary_path), "%s", binary_path);
+
+    /* Compute SHA-1 hash if binary file is locally accessible */
+    char bin_file[MAX_PATH_LEN];
+    snprintf(bin_file, sizeof(bin_file), "%s", binary_path);
+    char *sp = strchr(bin_file, ' ');
+    if (sp) *sp = '\0';
+    if (access(bin_file, R_OK) == 0) {
+        sha1_file(bin_file, req.binary_hash);
+    }
+
     req.cores = htonl(cores);
     req.ram_mb = htonl(ram_mb);
     req.time_sec = htonl(time_sec);

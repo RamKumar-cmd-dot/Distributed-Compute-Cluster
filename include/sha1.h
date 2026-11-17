@@ -1,0 +1,149 @@
+#ifndef OSN_SHA1_H
+#define OSN_SHA1_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+#define SHA1_DIGEST_LEN 20
+#define SHA1_HEX_STRING_LEN 40
+
+typedef struct {
+    uint32_t state[5];
+    uint32_t count[2];
+    uint8_t buffer[64];
+} OSN_SHA1Context;
+
+#define OSN_SHA1_ROTL(bits, word) (((word) << (bits)) | ((word) >> (32 - (bits))))
+
+static inline void osn_sha1_transform(uint32_t state[5], const uint8_t buffer[64]) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
+    uint32_t w[80];
+
+    for (int t = 0; t < 16; t++) {
+        w[t] = ((uint32_t)buffer[t * 4] << 24) |
+               ((uint32_t)buffer[t * 4 + 1] << 16) |
+               ((uint32_t)buffer[t * 4 + 2] << 8) |
+               ((uint32_t)buffer[t * 4 + 3]);
+    }
+    for (int t = 16; t < 80; t++) {
+        w[t] = OSN_SHA1_ROTL(1, w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]);
+    }
+
+    for (int t = 0; t < 20; t++) {
+        uint32_t temp = OSN_SHA1_ROTL(5, a) + ((b & c) | ((~b) & d)) + e + w[t] + 0x5A827999;
+        e = d; d = c; c = OSN_SHA1_ROTL(30, b); b = a; a = temp;
+    }
+    for (int t = 20; t < 40; t++) {
+        uint32_t temp = OSN_SHA1_ROTL(5, a) + (b ^ c ^ d) + e + w[t] + 0x6ED9EBA1;
+        e = d; d = c; c = OSN_SHA1_ROTL(30, b); b = a; a = temp;
+    }
+    for (int t = 40; t < 60; t++) {
+        uint32_t temp = OSN_SHA1_ROTL(5, a) + ((b & c) | (b & d) | (c & d)) + e + w[t] + 0x8F1BBCDC;
+        e = d; d = c; c = OSN_SHA1_ROTL(30, b); b = a; a = temp;
+    }
+    for (int t = 60; t < 80; t++) {
+        uint32_t temp = OSN_SHA1_ROTL(5, a) + (b ^ c ^ d) + e + w[t] + 0xCA62C1D6;
+        e = d; d = c; c = OSN_SHA1_ROTL(30, b); b = a; a = temp;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+}
+
+static inline void osn_sha1_init(OSN_SHA1Context *ctx) {
+    ctx->state[0] = 0x67452301;
+    ctx->state[1] = 0xEFCDAB89;
+    ctx->state[2] = 0x98BADCFE;
+    ctx->state[3] = 0x10325476;
+    ctx->state[4] = 0xC3D2E1F0;
+    ctx->count[0] = ctx->count[1] = 0;
+}
+
+static inline void osn_sha1_update(OSN_SHA1Context *ctx, const uint8_t *data, size_t len) {
+    size_t i, j;
+    j = (ctx->count[0] >> 3) & 63;
+    if ((ctx->count[0] += (uint32_t)(len << 3)) < (uint32_t)(len << 3)) {
+        ctx->count[1]++;
+    }
+    ctx->count[1] += (uint32_t)(len >> 29);
+
+    if ((j + len) > 63) {
+        memcpy(&ctx->buffer[j], data, (i = 64 - j));
+        osn_sha1_transform(ctx->state, ctx->buffer);
+        for (; i + 63 < len; i += 64) {
+            osn_sha1_transform(ctx->state, &data[i]);
+        }
+        j = 0;
+    } else {
+        i = 0;
+    }
+    memcpy(&ctx->buffer[j], &data[i], len - i);
+}
+
+static inline void osn_sha1_final(OSN_SHA1Context *ctx, uint8_t digest[20]) {
+    uint8_t finalcount[8];
+    for (int i = 0; i < 8; i++) {
+        finalcount[i] = (uint8_t)((ctx->count[(i >= 4 ? 0 : 1)] >> ((3 - (i & 3)) * 8)) & 255);
+    }
+    uint8_t c = 0x80;
+    osn_sha1_update(ctx, &c, 1);
+    while ((ctx->count[0] & 504) != 448) {
+        c = 0x00;
+        osn_sha1_update(ctx, &c, 1);
+    }
+    osn_sha1_update(ctx, finalcount, 8);
+    for (int i = 0; i < 20; i++) {
+        digest[i] = (uint8_t)((ctx->state[i >> 2] >> ((3 - (i & 3)) * 8)) & 255);
+    }
+}
+
+static inline int sha1_buffer(const void *buf, size_t len, char *out_hex) {
+    if (!out_hex) return -1;
+    OSN_SHA1Context ctx;
+    osn_sha1_init(&ctx);
+    if (buf && len > 0) {
+        osn_sha1_update(&ctx, (const uint8_t *)buf, len);
+    }
+    uint8_t digest[20];
+    osn_sha1_final(&ctx, digest);
+    for (int i = 0; i < 20; i++) {
+        snprintf(out_hex + i * 2, 3, "%02x", digest[i]);
+    }
+    out_hex[40] = '\0';
+    return 0;
+}
+
+static inline int sha1_file(const char *filepath, char *out_hex) {
+    if (!filepath || !out_hex) return -1;
+    int fd = open(filepath, O_RDONLY);
+    if (fd < 0) return -1;
+
+    OSN_SHA1Context ctx;
+    osn_sha1_init(&ctx);
+
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        osn_sha1_update(&ctx, (const uint8_t *)buf, (size_t)n);
+    }
+    close(fd);
+    if (n < 0) return -1;
+
+    uint8_t digest[20];
+    osn_sha1_final(&ctx, digest);
+    for (int i = 0; i < 20; i++) {
+        snprintf(out_hex + i * 2, 3, "%02x", digest[i]);
+    }
+    out_hex[40] = '\0';
+    return 0;
+}
+
+#endif /* OSN_SHA1_H */
