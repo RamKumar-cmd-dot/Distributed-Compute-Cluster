@@ -2,6 +2,7 @@
 #include "socket_helper.h"
 #include "log.h"
 #include "job_runner.h"
+#include "cache.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -196,7 +197,7 @@ static void run_worker_loop(WorkerContext *ctx) {
 
             if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
                 hdr.payload_len >= sizeof(JobDispatchPayload)) {
-                job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload);
+                job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload, hdr.payload_len);
             } else if (hdr.msg_type == MSG_WORKER_JOB_KILL && payload &&
                        hdr.payload_len >= sizeof(JobKillPayload)) {
                 JobKillPayload *kp = (JobKillPayload *)payload;
@@ -230,6 +231,7 @@ static void run_worker_loop(WorkerContext *ctx) {
 int main(int argc, char *argv[]) {
     memset(&g_ctx, 0, sizeof(g_ctx));
     job_manager_init(&g_job_mgr);
+    worker_cache_init(NULL);
     g_ctx.discovery_port = DEFAULT_DISCOVERY_PORT;
     g_ctx.running = true;
 

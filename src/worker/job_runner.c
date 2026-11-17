@@ -1,5 +1,6 @@
 #include "job_runner.h"
 #include "sandbox.h"
+#include "cache.h"
 #include "socket_helper.h"
 #include "log.h"
 #include "telemetry.h"
@@ -169,7 +170,9 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     return ret;
 }
 
-int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch) {
+int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch, uint32_t total_payload_len) {
+    if (!jm || !ctx || !dispatch) return -1;
+
     int slot = -1;
     for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
         if (!jm->jobs[i].is_running) {
@@ -194,8 +197,94 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     int time_sec = ntohl(dispatch->time_sec);
     if (time_sec <= 0) time_sec = dispatch->time_sec;
 
+    uint32_t bin_size = ntohl(dispatch->binary_file_size);
+    if (bin_size == 0 && dispatch->binary_file_size > 0) {
+        bin_size = dispatch->binary_file_size;
+    }
+
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+
+    /* Determine if this is a bare PATH command (e.g. "ls", "grep") */
+    bool is_path = dispatch->is_path_command;
+    if (!is_path && strchr(dispatch->binary_name, '/') == NULL &&
+        dispatch->binary_hash[0] == '\0' && bin_size == 0 && !dispatch->is_cached) {
+        char first_tok[MAX_PATH_LEN];
+        strncpy(first_tok, dispatch->binary_name, sizeof(first_tok) - 1);
+        first_tok[sizeof(first_tok) - 1] = '\0';
+        char *sp = strchr(first_tok, ' ');
+        if (sp) *sp = '\0';
+        if (access(first_tok, F_OK) != 0) {
+            is_path = true;
+        }
+    }
+
+    char exec_source_path[MAX_PATH_LEN] = {0};
+
+    if (is_path) {
+        /* Bare PATH command: no cache or binary transfer */
+        log_line(tag, "Job %d: Path command '%s'", job_id, dispatch->binary_name);
+    } else {
+        /* Check binary source: over-the-wire payload, cache hit, or local fallback */
+        if (bin_size > 0 && total_payload_len >= sizeof(JobDispatchPayload) + bin_size) {
+            const void *bin_data = (const char *)dispatch + sizeof(JobDispatchPayload);
+            char cached[MAX_PATH_LEN] = {0};
+            if (worker_cache_store(dispatch->binary_name, dispatch->binary_hash, bin_data, bin_size,
+                                   cached, sizeof(cached)) == 0) {
+                log_line(tag, "Job %d: Received and cached binary %s (%u bytes, hash %s)",
+                         job_id, dispatch->binary_name, bin_size, dispatch->binary_hash);
+                snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
+            } else {
+                log_line(tag, "Error: Failed to store received binary in cache for Job %d", job_id);
+                return -1;
+            }
+        } else if (dispatch->is_cached) {
+            char cached[MAX_PATH_LEN] = {0};
+            if (worker_cache_lookup(dispatch->binary_name, dispatch->binary_hash, cached, sizeof(cached)) == 0) {
+                log_line(tag, "Job %d: Using cached binary %s (hash %s) -> %s",
+                         job_id, dispatch->binary_name, dispatch->binary_hash, cached);
+                snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
+            } else {
+                /* Cache miss! */
+                log_line(tag, "Job %d: Cache miss! Binary %s (hash %s) not found in cache",
+                         job_id, dispatch->binary_name, dispatch->binary_hash);
+                if (ctx->sock_fd >= 0) {
+                    WorkerCacheMissPayload miss;
+                    memset(&miss, 0, sizeof(miss));
+                    miss.worker_id = htonl(ctx->id);
+                    miss.job_id = htonl(job_id);
+                    snprintf(miss.binary_name, sizeof(miss.binary_name), "%s", dispatch->binary_name);
+                    snprintf(miss.binary_hash, sizeof(miss.binary_hash), "%s", dispatch->binary_hash);
+                    send_msg(ctx->sock_fd, MSG_WORKER_CACHE_MISS, STATUS_OK, &miss, sizeof(miss));
+                }
+                return -1;
+            }
+        } else {
+            /* Local file fallback for tests/local development */
+            char first_tok[MAX_PATH_LEN];
+            snprintf(first_tok, sizeof(first_tok), "%s", dispatch->binary_name);
+            char *sp = strchr(first_tok, ' ');
+            if (sp) *sp = '\0';
+
+            if (access(first_tok, F_OK) == 0) {
+                char hash[MAX_HASH_LEN] = {0};
+                if (dispatch->binary_hash[0] != '\0') {
+                    snprintf(hash, sizeof(hash), "%s", dispatch->binary_hash);
+                } else {
+                    worker_cache_sha1_file(first_tok, hash);
+                }
+                char cached[MAX_PATH_LEN] = {0};
+                if (worker_cache_store_from_file(first_tok, hash, first_tok, cached, sizeof(cached)) == 0) {
+                    snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
+                } else {
+                    snprintf(exec_source_path, sizeof(exec_source_path), "%s", first_tok);
+                }
+            } else {
+                snprintf(exec_source_path, sizeof(exec_source_path), "%s", dispatch->binary_name);
+            }
+        }
+    }
+
     log_line(tag, "Job %d ASSIGNED, forking...", job_id);
 
     char bin_path[MAX_PATH_LEN];
@@ -231,11 +320,12 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         char *exec_cmd = args[0];
 
         /* Setup the 5 sandbox steps and output redirection to output.log */
-        if (setup_child_sandbox(job_id, exec_cmd, dispatch->is_path_command, time_sec, ram_mb) < 0) {
+        const char *sb_bin = (exec_source_path[0] != '\0') ? exec_source_path : exec_cmd;
+        if (setup_child_sandbox(job_id, sb_bin, is_path, time_sec, ram_mb) < 0) {
             _exit(1);
         }
 
-        if (!dispatch->is_path_command) {
+        if (!is_path) {
             char name_copy[512];
             strncpy(name_copy, exec_cmd, sizeof(name_copy) - 1);
             char *bname = basename(name_copy);

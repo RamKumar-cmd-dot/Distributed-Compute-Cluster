@@ -56,11 +56,24 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
     if (!is_path_command && binary_path && binary_path[0] != '\0') {
         char path_copy[512];
         strncpy(path_copy, binary_path, sizeof(path_copy) - 1);
+        path_copy[sizeof(path_copy) - 1] = '\0';
         char *bname = basename(path_copy);
 
         snprintf(target_bin_path, sizeof(target_bin_path), "%s/%s", job_dir, bname);
         /* Copy binary into job directory if accessible */
         copy_binary_file(binary_path, target_bin_path);
+
+        /* If bname has a hash suffix like hello_8628..., also place /tmp/osn_job_<id>/hello */
+        char clean_name[256];
+        strncpy(clean_name, bname, sizeof(clean_name) - 1);
+        clean_name[sizeof(clean_name) - 1] = '\0';
+        char *underscore = strrchr(clean_name, '_');
+        if (underscore && strlen(underscore + 1) >= 32) {
+            *underscore = '\0';
+            char clean_target[512];
+            snprintf(clean_target, sizeof(clean_target), "%s/%s", job_dir, clean_name);
+            copy_binary_file(binary_path, clean_target);
+        }
     }
 
     /* Change into job directory */
