@@ -197,6 +197,8 @@ int worker_cache_get_path(const char *binary_name, const char *binary_hash, char
     char name_copy[MAX_PATH_LEN];
     strncpy(name_copy, binary_name, sizeof(name_copy) - 1);
     name_copy[sizeof(name_copy) - 1] = '\0';
+    char *sp = strchr(name_copy, ' ');
+    if (sp) *sp = '\0';
     char *bname = basename(name_copy);
 
     int written = 0;
@@ -365,6 +367,8 @@ int worker_cache_lookup(const char *binary_name, const char *binary_hash,
         char name_copy[MAX_PATH_LEN];
         strncpy(name_copy, binary_name, sizeof(name_copy) - 1);
         name_copy[sizeof(name_copy) - 1] = '\0';
+        char *sp = strchr(name_copy, ' ');
+        if (sp) *sp = '\0';
         char *bname = basename(name_copy);
 
         snprintf(path, sizeof(path), "%s/%s", cdir, bname);
