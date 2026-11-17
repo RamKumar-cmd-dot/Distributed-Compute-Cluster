@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <fcntl.h>
 
 typedef struct {
     SchedulerContext *ctx;
@@ -66,6 +67,7 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     memset(ctx->job_log_lens, 0, sizeof(ctx->job_log_lens));
     memset(ctx->log_subscribers, 0, sizeof(ctx->log_subscribers));
     ctx->num_log_subscribers = 0;
+    memset(ctx->worker_caches, 0, sizeof(ctx->worker_caches));
 
     return 0;
 }
@@ -170,6 +172,83 @@ void scheduler_destroy(SchedulerContext *ctx) {
     }
     pthread_mutex_unlock(&ctx->logs_lock);
     pthread_mutex_destroy(&ctx->logs_lock);
+
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (ctx->worker_caches[i]) {
+            free(ctx->worker_caches[i]);
+            ctx->worker_caches[i] = NULL;
+        }
+    }
+}
+
+/* Worker cache tracking (Section 13) */
+bool scheduler_worker_has_cached_hash(const SchedulerContext *ctx, int worker_id, const char *hash) {
+    if (!ctx || !hash || hash[0] == '\0') return false;
+    for (int i = 0; i < ctx->num_workers; i++) {
+        if (ctx->workers[i].id == worker_id) {
+            WorkerCacheList *list = ctx->worker_caches[i];
+            if (!list) return false;
+            for (int h = 0; h < list->count; h++) {
+                if (strcmp(list->hashes[h], hash) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+void scheduler_worker_add_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash) {
+    if (!ctx || !hash || hash[0] == '\0') return;
+    for (int i = 0; i < ctx->num_workers; i++) {
+        if (ctx->workers[i].id == worker_id) {
+            if (!ctx->worker_caches[i]) {
+                ctx->worker_caches[i] = calloc(1, sizeof(WorkerCacheList));
+                if (!ctx->worker_caches[i]) return;
+            }
+            WorkerCacheList *list = ctx->worker_caches[i];
+            for (int h = 0; h < list->count; h++) {
+                if (strcmp(list->hashes[h], hash) == 0) return;
+            }
+            if (list->count < MAX_CACHED_HASHES_PER_WORKER) {
+                snprintf(list->hashes[list->count++], MAX_HASH_LEN, "%s", hash);
+            }
+            return;
+        }
+    }
+}
+
+void scheduler_worker_remove_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash) {
+    if (!ctx || !hash || hash[0] == '\0') return;
+    for (int i = 0; i < ctx->num_workers; i++) {
+        if (ctx->workers[i].id == worker_id) {
+            WorkerCacheList *list = ctx->worker_caches[i];
+            if (!list) return;
+            for (int h = 0; h < list->count; h++) {
+                if (strcmp(list->hashes[h], hash) == 0) {
+                    for (int k = h; k < list->count - 1; k++) {
+                        memcpy(list->hashes[k], list->hashes[k + 1], MAX_HASH_LEN);
+                    }
+                    list->count--;
+                    return;
+                }
+            }
+            return;
+        }
+    }
+}
+
+void scheduler_worker_clear_cached_hashes(SchedulerContext *ctx, int worker_id) {
+    if (!ctx) return;
+    for (int i = 0; i < ctx->num_workers; i++) {
+        if (ctx->workers[i].id == worker_id) {
+            if (ctx->worker_caches[i]) {
+                ctx->worker_caches[i]->count = 0;
+            }
+            return;
+        }
+    }
 }
 
 void scheduler_trigger_scheduling(SchedulerContext *ctx) {
@@ -983,8 +1062,8 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     pthread_mutex_unlock(&ctx->workers_lock);
 }
 
-/* Tiebreaker comparator (Section 4D / Section 18) */
-static bool worker_is_better(const WorkerInfo *a, const WorkerInfo *b) {
+/* Tiebreaker comparator (Section 4D, Section 13, Section 18: idle > cached > lowest CPU% > fewest jobs > lowest ID) */
+static bool worker_is_better(const SchedulerContext *ctx, const WorkerInfo *a, const WorkerInfo *b, const char *binary_hash) {
     if (!b) return true;
     if (!a) return false;
 
@@ -994,15 +1073,23 @@ static bool worker_is_better(const WorkerInfo *a, const WorkerInfo *b) {
     if (a_idle && !b_idle) return true;
     if (!a_idle && b_idle) return false;
 
-    /* (b) Lowest CPU load */
+    /* (b) Binary already cached (Section 13) over not cached, compared within the idle group and within the busy group */
+    if (binary_hash && binary_hash[0] != '\0') {
+        bool a_cached = scheduler_worker_has_cached_hash(ctx, a->id, binary_hash);
+        bool b_cached = scheduler_worker_has_cached_hash(ctx, b->id, binary_hash);
+        if (a_cached && !b_cached) return true;
+        if (!a_cached && b_cached) return false;
+    }
+
+    /* (c) Lowest CPU load */
     if (a->cpu_load < b->cpu_load) return true;
     if (a->cpu_load > b->cpu_load) return false;
 
-    /* (c) Fewest running jobs */
+    /* (d) Fewest running jobs */
     if (a->running_jobs < b->running_jobs) return true;
     if (a->running_jobs > b->running_jobs) return false;
 
-    /* (d) Lower ID for determinism */
+    /* (e) Lower ID for determinism */
     return a->id < b->id;
 }
 
@@ -1162,17 +1249,30 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             if (wi->ram_free_mb < job->ram_req_mb) continue;
             if (wi->gpu_free < job->gpu_req) continue;
 
-            if (!best || worker_is_better(wi, best)) {
+            if (!best || worker_is_better(ctx, wi, best, job->binary_hash)) {
                 runner_up = best;
                 best = wi;
-            } else if (!runner_up || worker_is_better(wi, runner_up)) {
+            } else if (!runner_up || worker_is_better(ctx, wi, runner_up, job->binary_hash)) {
                 runner_up = wi;
             }
         }
 
         if (best && runner_up) {
-            if (best->running_jobs == 0 && runner_up->running_jobs > 0) {
+            bool best_idle = (best->running_jobs == 0);
+            bool runner_idle = (runner_up->running_jobs == 0);
+            bool best_cached = (job->binary_hash[0] != '\0') &&
+                               scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
+            bool runner_cached = (job->binary_hash[0] != '\0') &&
+                                 scheduler_worker_has_cached_hash(ctx, runner_up->id, job->binary_hash);
+
+            if (best_idle && !runner_idle) {
                 snprintf(reason, sizeof(reason), "chosen over %d: idle vs busy", runner_up->id);
+            } else if (best_cached && !runner_cached) {
+                if (best_idle && runner_idle) {
+                    snprintf(reason, sizeof(reason), "chosen over %d: binary cached vs not cached, both idle", runner_up->id);
+                } else {
+                    snprintf(reason, sizeof(reason), "chosen over %d: binary cached vs not cached, both busy", runner_up->id);
+                }
             } else if (best->cpu_load != runner_up->cpu_load) {
                 snprintf(reason, sizeof(reason), "chosen over %d: CPU %d%% vs %d%%",
                          runner_up->id, best->cpu_load, runner_up->cpu_load);
@@ -1180,7 +1280,7 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
                 snprintf(reason, sizeof(reason), "chosen over %d: %d jobs vs %d",
                          runner_up->id, best->running_jobs, runner_up->running_jobs);
             } else {
-                snprintf(reason, sizeof(reason), "chosen over %d", runner_up->id);
+                snprintf(reason, sizeof(reason), "chosen over %d: lowest ID", runner_up->id);
             }
         } else if (best) {
             snprintf(reason, sizeof(reason), "only qualifying worker");
@@ -1197,19 +1297,32 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             job->assigned_worker_id = best->id;
             job->start_time = now;
 
+            bool is_cached = (job->binary_hash[0] != '\0') &&
+                             scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
+
             JobDispatchPayload dp;
             memset(&dp, 0, sizeof(dp));
             dp.job_id = htonl(job->id);
             strncpy(dp.binary_name, job->binary_path, sizeof(dp.binary_name) - 1);
+            if (job->binary_hash[0] != '\0') {
+                strncpy(dp.binary_hash, job->binary_hash, sizeof(dp.binary_hash) - 1);
+            }
             dp.cores = htonl(job->cores_req);
             dp.ram_mb = htonl(job->ram_req_mb);
             dp.time_sec = htonl(job->time_limit_sec);
-            dp.is_cached = false;
+            dp.is_cached = is_cached;
             dp.is_path_command = (strchr(job->binary_path, '/') == NULL);
 
             send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
 
             log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
+
+            if (is_cached) {
+                log_line("SCHEDULER", "Job %d: %s already cached (sha1 %s) on Worker %d, not sending",
+                         job->id, job->binary_path, job->binary_hash, best->id);
+            } else if (job->binary_hash[0] != '\0') {
+                scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
+            }
 
             char evt[128];
             if (job->attempts > 0) {
@@ -1389,6 +1502,57 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                 }
                 pthread_mutex_unlock(&ctx->workers_lock);
                 scheduler_trigger_scheduling(ctx);
+                break;
+            }
+            case MSG_WORKER_CACHE_REPORT: {
+                if (payload && hdr.payload_len >= sizeof(WorkerCacheReportPayload)) {
+                    WorkerCacheReportPayload *rp = (WorkerCacheReportPayload *)payload;
+                    int count = ntohl(rp->cached_count);
+                    if (count < 0 || count > 1000) count = rp->cached_count;
+                    if (count >= 0 && hdr.payload_len >= sizeof(WorkerCacheReportPayload) + (size_t)count * sizeof(WorkerCacheEntry)) {
+                        WorkerCacheEntry *entries = (WorkerCacheEntry *)((char *)payload + sizeof(WorkerCacheReportPayload));
+                        pthread_mutex_lock(&ctx->workers_lock);
+                        WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+                        if (w) {
+                            scheduler_worker_clear_cached_hashes(ctx, worker_id);
+                            for (int c = 0; c < count; c++) {
+                                scheduler_worker_add_cached_hash(ctx, worker_id, entries[c].binary_hash);
+                            }
+                            log_line("SCHEDULER", "Worker %d reported %d cached binaries.", worker_id, count);
+                        }
+                        pthread_mutex_unlock(&ctx->workers_lock);
+                    }
+                }
+                break;
+            }
+            case MSG_WORKER_CACHE_MISS: {
+                if (payload && hdr.payload_len >= sizeof(WorkerCacheMissPayload)) {
+                    WorkerCacheMissPayload *mp = (WorkerCacheMissPayload *)payload;
+                    int jid = ntohl(mp->job_id);
+                    if (jid <= 0) jid = mp->job_id;
+                    log_line("SCHEDULER", "Worker %d reported cache miss for Job %d (hash: %s).",
+                             worker_id, jid, mp->binary_hash);
+                    pthread_mutex_lock(&ctx->workers_lock);
+                    scheduler_worker_remove_cached_hash(ctx, worker_id, mp->binary_hash);
+                    WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+                    pthread_mutex_unlock(&ctx->workers_lock);
+
+                    /* Reset job state back to QUEUED without counting as a failed attempt (Spec Section 13) */
+                    pthread_mutex_lock(&ctx->queue_lock);
+                    JobInfo *j = scheduler_find_job(ctx, jid);
+                    if (j && j->state == JOB_STATE_RUNNING) {
+                        j->state = JOB_STATE_QUEUED;
+                        j->assigned_worker_id = -1;
+                        if (w) {
+                            w->cores_free += j->cores_req;
+                            w->ram_free_mb += j->ram_req_mb;
+                            w->gpu_free += j->gpu_req;
+                            if (w->running_jobs > 0) w->running_jobs--;
+                        }
+                    }
+                    pthread_mutex_unlock(&ctx->queue_lock);
+                    scheduler_trigger_scheduling(ctx);
+                }
                 break;
             }
 

@@ -19,6 +19,13 @@ typedef struct {
     bool active;
 } LogSubscriber;
 
+#define MAX_CACHED_HASHES_PER_WORKER 256
+
+typedef struct {
+    char hashes[MAX_CACHED_HASHES_PER_WORKER][MAX_HASH_LEN];
+    int count;
+} WorkerCacheList;
+
 typedef struct {
     int tcp_port;
     int discovery_port;
@@ -58,6 +65,9 @@ typedef struct {
     pthread_mutex_t conn_threads_lock;
     pthread_cond_t conn_threads_cond;
     int active_conn_threads;
+
+    /* Worker cache tracking (Section 13) */
+    WorkerCacheList *worker_caches[MAX_WORKERS];
 } SchedulerContext;
 
 /* Core scheduler API */
@@ -92,5 +102,11 @@ int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRe
 void scheduler_remove_worker(SchedulerContext *ctx, int worker_id);
 WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id);
 void scheduler_check_worker_heartbeats(SchedulerContext *ctx);
+
+/* Worker cache tracking (Section 13) */
+bool scheduler_worker_has_cached_hash(const SchedulerContext *ctx, int worker_id, const char *hash);
+void scheduler_worker_add_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash);
+void scheduler_worker_remove_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash);
+void scheduler_worker_clear_cached_hashes(SchedulerContext *ctx, int worker_id);
 
 #endif /* OSN_SCHEDULER_H */
