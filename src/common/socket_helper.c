@@ -11,11 +11,15 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 int send_all(int fd, const void *buf, size_t len) {
     const char *ptr = (const char *)buf;
     size_t total_sent = 0;
     while (total_sent < len) {
-        ssize_t sent = send(fd, ptr + total_sent, len - total_sent, 0);
+        ssize_t sent = send(fd, ptr + total_sent, len - total_sent, MSG_NOSIGNAL);
         if (sent <= 0) {
             if (sent < 0 && (errno == EINTR)) {
                 continue;
