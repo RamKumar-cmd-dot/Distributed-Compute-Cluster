@@ -47,6 +47,8 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	./tests/test_worker_drain
 	$(CC) $(CFLAGS) tests/test_worker_cache.c src/worker/cache.o src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_cache $(LDFLAGS)
 	./tests/test_worker_cache
+	$(CC) $(CFLAGS) tests/test_worker_lru_cache.c src/worker/cache.o src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_lru_cache $(LDFLAGS)
+	./tests/test_worker_lru_cache
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
 	python3 tests/test_client_commands.py
@@ -84,4 +86,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_member_a_day5 tests/test_member_a_day6 tests/test_member_a_day8 tests/test_member_a_day9 tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain tests/test_worker_cache
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_member_a_day5 tests/test_member_a_day6 tests/test_member_a_day8 tests/test_member_a_day9 tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain tests/test_worker_cache tests/test_worker_lru_cache

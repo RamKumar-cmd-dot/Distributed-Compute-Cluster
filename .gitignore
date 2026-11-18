@@ -30,3 +30,4 @@
 /tests/test_worker_crash_and_cancel
 /tests/test_worker_drain
 /tests/test_worker_cache
+/tests/test_worker_lru_cache
