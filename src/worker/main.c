@@ -96,6 +96,9 @@ int worker_connect_and_register(WorkerContext *ctx) {
              ctx->id, ctx->cores, ctx->ram_mb, ctx->gpu);
     log_line(tag, "Heartbeat active. Waiting for jobs...");
 
+    /* Rescan cache folder on startup/reconnect and report cached hashes to scheduler (Section 13) */
+    worker_cache_send_report(ctx->sock_fd, ctx->id);
+
     return 0;
 }
 
