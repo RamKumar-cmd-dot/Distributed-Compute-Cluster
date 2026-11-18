@@ -229,6 +229,20 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         if (bin_size > 0 && total_payload_len >= sizeof(JobDispatchPayload) + bin_size) {
             const void *bin_data = (const char *)dispatch + sizeof(JobDispatchPayload);
             char cached[MAX_PATH_LEN] = {0};
+
+            /* Evict LRU files if needed to accommodate incoming binary (Section 13) */
+            const char *in_use_hashes[MAX_ACTIVE_WORKER_JOBS];
+            int in_use_count = 0;
+            for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+                if (jm->jobs[i].is_running && jm->jobs[i].binary_hash[0] != '\0') {
+                    in_use_hashes[in_use_count++] = jm->jobs[i].binary_hash;
+                }
+            }
+            int evicted = worker_cache_evict_lru(bin_size, dispatch->binary_hash, in_use_hashes, in_use_count);
+            if (evicted > 0 && ctx->sock_fd >= 0) {
+                worker_cache_send_report(ctx->sock_fd, ctx->id);
+            }
+
             if (worker_cache_store(dispatch->binary_name, dispatch->binary_hash, bin_data, bin_size,
                                    cached, sizeof(cached)) == 0) {
                 log_line(tag, "Job %d: Received and cached binary %s (%u bytes, hash %s)",
@@ -273,6 +287,20 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 } else {
                     worker_cache_sha1_file(first_tok, hash);
                 }
+                struct stat st;
+                uint64_t file_sz = (stat(first_tok, &st) == 0) ? (uint64_t)st.st_size : 0;
+                const char *in_use_hashes[MAX_ACTIVE_WORKER_JOBS];
+                int in_use_count = 0;
+                for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+                    if (jm->jobs[i].is_running && jm->jobs[i].binary_hash[0] != '\0') {
+                        in_use_hashes[in_use_count++] = jm->jobs[i].binary_hash;
+                    }
+                }
+                int evicted = worker_cache_evict_lru(file_sz, hash, in_use_hashes, in_use_count);
+                if (evicted > 0 && ctx->sock_fd >= 0) {
+                    worker_cache_send_report(ctx->sock_fd, ctx->id);
+                }
+
                 char cached[MAX_PATH_LEN] = {0};
                 if (worker_cache_store_from_file(first_tok, hash, first_tok, cached, sizeof(cached)) == 0) {
                     snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
@@ -350,6 +378,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->job_id = job_id;
     aj->pid = pid;
     snprintf(aj->binary_name, sizeof(aj->binary_name), "%s", dispatch->binary_name);
+    snprintf(aj->binary_hash, sizeof(aj->binary_hash), "%s", dispatch->binary_hash);
     aj->is_path_command = dispatch->is_path_command;
     aj->cores = cores;
     aj->ram_mb = ram_mb;
@@ -361,6 +390,11 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->log_offset = 0;
     aj->last_tail_ms = get_time_ms();
     jm->count++;
+
+    /* Mark program as used when job starts from it (Section 13) */
+    if (!is_path) {
+        worker_cache_mark_used(dispatch->binary_name, dispatch->binary_hash);
+    }
 
     return 0;
 }

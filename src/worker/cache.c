@@ -1,5 +1,6 @@
 #include "cache.h"
 #include "log.h"
+#include "socket_helper.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,10 +13,12 @@
 #include <libgen.h>
 #include <time.h>
 #include <pwd.h>
+#include <arpa/inet.h>
 
 static char s_cache_dir[MAX_PATH_LEN] = "cache";
 static bool s_initialized = false;
 static unsigned int s_tmp_counter = 0;
+static uint64_t s_cache_limit_bytes = (uint64_t)DEFAULT_CACHE_SIZE_MB * 1024ULL * 1024ULL;
 
 /* ---------------- SHA-1 Implementation (RFC 3174) ---------------- */
 typedef struct {
@@ -171,6 +174,14 @@ int worker_cache_init(const char *override_dir) {
         if (mkdir(s_cache_dir, 0755) < 0 && errno != EEXIST) {
             log_line("WORKER", "Error creating cache directory %s: %s", s_cache_dir, strerror(errno));
             return -1;
+        }
+    }
+
+    const char *env_size = getenv("OSN_CACHE_SIZE_MB");
+    if (env_size && env_size[0] != '\0') {
+        int mb = atoi(env_size);
+        if (mb > 0) {
+            s_cache_limit_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
         }
     }
 
@@ -428,4 +439,214 @@ int worker_cache_copy_to_sandbox(const char *cached_path, const char *target_bin
     }
 
     return 0;
+}
+
+uint64_t worker_cache_get_limit_bytes(void) {
+    return s_cache_limit_bytes;
+}
+
+void worker_cache_set_limit_mb(int mb) {
+    if (mb > 0) {
+        s_cache_limit_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+    }
+}
+
+uint64_t worker_cache_get_total_size(void) {
+    const char *cdir = worker_cache_get_dir();
+    DIR *d = opendir(cdir);
+    if (!d) return 0;
+
+    uint64_t total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* files */
+        char fullpath[MAX_PATH_LEN * 2];
+        snprintf(fullpath, sizeof(fullpath), "%s/%s", cdir, ent->d_name);
+        struct stat st;
+        if (stat(fullpath, &st) == 0 && S_ISREG(st.st_mode)) {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+int worker_cache_mark_used(const char *binary_name, const char *binary_hash) {
+    char path[MAX_PATH_LEN * 2];
+    if (worker_cache_lookup(binary_name, binary_hash, path, sizeof(path)) != 0) {
+        return -1;
+    }
+    struct timespec times[2];
+    times[0].tv_sec = time(NULL);
+    times[0].tv_nsec = 0;
+    times[1].tv_sec = time(NULL);
+    times[1].tv_nsec = 0;
+    return utimensat(AT_FDCWD, path, times, 0);
+}
+
+typedef struct {
+    char filename[MAX_PATH_LEN];
+    char fullpath[MAX_PATH_LEN * 2];
+    char hash[MAX_HASH_LEN];
+    uint64_t size;
+    time_t last_used;
+    bool is_protected;
+} CacheFileInfo;
+
+int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
+                           const char **in_use_hashes, int in_use_count) {
+    uint64_t total_size = worker_cache_get_total_size();
+    if (total_size + incoming_bytes <= s_cache_limit_bytes) {
+        return 0; /* Fits comfortably within limit */
+    }
+
+    const char *cdir = worker_cache_get_dir();
+    DIR *d = opendir(cdir);
+    if (!d) return -1;
+
+    CacheFileInfo files[MAX_CACHE_ENTRIES];
+    int count = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
+        if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* */
+
+        char fullpath[MAX_PATH_LEN * 2];
+        snprintf(fullpath, sizeof(fullpath), "%s/%s", cdir, ent->d_name);
+        struct stat st;
+        if (stat(fullpath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        CacheFileInfo *info = &files[count];
+        snprintf(info->filename, sizeof(info->filename), "%s", ent->d_name);
+        snprintf(info->fullpath, sizeof(info->fullpath), "%s", fullpath);
+        info->size = (uint64_t)st.st_size;
+        info->last_used = st.st_mtime;
+        info->is_protected = false;
+
+        /* Extract hash from filename (format: <bname>_<hash> or <hash>) */
+        info->hash[0] = '\0';
+        char *underscore = strrchr(ent->d_name, '_');
+        if (underscore && strlen(underscore + 1) >= 32) {
+            snprintf(info->hash, sizeof(info->hash), "%s", underscore + 1);
+        } else if (strlen(ent->d_name) >= 32) {
+            snprintf(info->hash, sizeof(info->hash), "%s", ent->d_name);
+        }
+
+        /* Check if protected: newly incoming file */
+        if (protected_hash && protected_hash[0] != '\0') {
+            if (info->hash[0] != '\0' && strcmp(info->hash, protected_hash) == 0) {
+                info->is_protected = true;
+            }
+        }
+
+        /* Check if protected: currently in-use by running job */
+        if (!info->is_protected && in_use_hashes && in_use_count > 0) {
+            for (int i = 0; i < in_use_count; i++) {
+                if (in_use_hashes[i] && in_use_hashes[i][0] != '\0' &&
+                    info->hash[0] != '\0' && strcmp(info->hash, in_use_hashes[i]) == 0) {
+                    info->is_protected = true;
+                    break;
+                }
+            }
+        }
+
+        count++;
+    }
+    closedir(d);
+
+    int evicted_count = 0;
+    while (total_size + incoming_bytes > s_cache_limit_bytes) {
+        /* Find oldest unprotected file */
+        int oldest_idx = -1;
+        time_t oldest_time = 0;
+
+        for (int i = 0; i < count; i++) {
+            if (files[i].is_protected || files[i].size == 0) continue;
+            if (oldest_idx < 0 || files[i].last_used < oldest_time) {
+                oldest_idx = i;
+                oldest_time = files[i].last_used;
+            }
+        }
+
+        if (oldest_idx < 0) {
+            /* No more files can be evicted */
+            break;
+        }
+
+        log_line("WORKER", "Cache eviction: evicted %s (hash: %s, size: %lu bytes)",
+                 files[oldest_idx].filename, files[oldest_idx].hash, (unsigned long)files[oldest_idx].size);
+
+        unlink(files[oldest_idx].fullpath);
+        total_size -= files[oldest_idx].size;
+        files[oldest_idx].size = 0; /* marked as evicted */
+        evicted_count++;
+    }
+
+    return evicted_count;
+}
+
+int worker_cache_send_report(int sock_fd, int worker_id) {
+    if (sock_fd < 0) return -1;
+
+    const char *cdir = worker_cache_get_dir();
+    DIR *d = opendir(cdir);
+    if (!d) return -1;
+
+    WorkerCacheEntry entries[MAX_CACHE_ENTRIES];
+    int count = 0;
+
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
+        if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* */
+
+        char fullpath[MAX_PATH_LEN * 2];
+        snprintf(fullpath, sizeof(fullpath), "%s/%s", cdir, ent->d_name);
+        struct stat st;
+        if (stat(fullpath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+
+        WorkerCacheEntry *entry = &entries[count];
+        memset(entry, 0, sizeof(*entry));
+        entry->file_size = htonl((uint32_t)st.st_size);
+
+        char name_buf[MAX_PATH_LEN];
+        snprintf(name_buf, sizeof(name_buf), "%s", ent->d_name);
+        char *underscore = strrchr(name_buf, '_');
+        if (underscore && strlen(underscore + 1) >= 32) {
+            *underscore = '\0';
+            snprintf(entry->binary_name, sizeof(entry->binary_name), "%s", name_buf);
+            snprintf(entry->binary_hash, sizeof(entry->binary_hash), "%s", underscore + 1);
+        } else {
+            snprintf(entry->binary_name, sizeof(entry->binary_name), "%s", name_buf);
+            worker_cache_sha1_file(fullpath, entry->binary_hash);
+        }
+
+        count++;
+    }
+    closedir(d);
+
+    size_t total_len = sizeof(WorkerCacheReportPayload) + (size_t)count * sizeof(WorkerCacheEntry);
+    char *buf = malloc(total_len);
+    if (!buf) return -1;
+
+    WorkerCacheReportPayload *rp = (WorkerCacheReportPayload *)buf;
+    rp->worker_id = htonl(worker_id);
+    rp->cached_count = htonl(count);
+
+    if (count > 0) {
+        memcpy(buf + sizeof(WorkerCacheReportPayload), entries, (size_t)count * sizeof(WorkerCacheEntry));
+    }
+
+    int res = send_msg(sock_fd, MSG_WORKER_CACHE_REPORT, STATUS_OK, buf, (uint32_t)total_len);
+    free(buf);
+
+    if (res == 0) {
+        char tag[32];
+        snprintf(tag, sizeof(tag), "WORKER %d", worker_id);
+        log_line(tag, "Reported %d cached binaries to scheduler.", count);
+    }
+    return res;
 }

@@ -14,6 +14,7 @@ typedef struct {
     int job_id;
     pid_t pid;
     char binary_name[MAX_PATH_LEN];
+    char binary_hash[MAX_HASH_LEN];
     bool is_path_command;
     int cores;
     int ram_mb;
