@@ -1054,6 +1054,14 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
 
     scheduler_check_dependencies_on_job_transition(ctx, job_id, JOB_STATE_CANCELLED);
 
+    /* Release hold on any jobs held by this job if cancelled (Section 10) */
+    for (int q = 0; q < ctx->queue_count; q++) {
+        if (ctx->queue[q].held_by_preemption && ctx->queue[q].preempted_by_p1_job_id == job_id) {
+            ctx->queue[q].held_by_preemption = false;
+            ctx->queue[q].preempted_by_p1_job_id = 0;
+        }
+    }
+
     pthread_mutex_unlock(&ctx->queue_lock);
 
     /* Send MSG_WORKER_JOB_KILL to worker if running */
@@ -1097,8 +1105,8 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     if (job_id <= 0) job_id = update->job_id;
 
     JobInfo *job = scheduler_find_job(ctx, job_id);
-    if (job && job->state == JOB_STATE_CANCELLED) {
-        /* Already cancelled and resources were already reclaimed */
+    if (job && (job->state == JOB_STATE_CANCELLED || job->state == JOB_STATE_QUEUED || job->held_by_preemption)) {
+        /* Already cancelled or preempted back to QUEUED: do not overwrite state or re-credit resources */
         pthread_cond_signal(&ctx->schedule_cond);
         pthread_mutex_unlock(&ctx->queue_lock);
         pthread_mutex_unlock(&ctx->workers_lock);
@@ -1524,6 +1532,57 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             }
         } else if (best) {
             snprintf(reason, sizeof(reason), "only qualifying worker");
+        } else {
+            /* Step 5(a): A priority 1 job tries preemption (Section 10 & Section 18) */
+            if (job->prio == 1 || job->effective_prio == 1) {
+                WorkerInfo *p_worker = NULL;
+                int victims[MAX_JOB_QUEUE];
+                int num_victims = 0;
+
+                if (scheduler_find_preemption_candidate(ctx, job, &p_worker, victims, &num_victims)) {
+                    /* Kill each victim and reclaim resources */
+                    for (int v = 0; v < num_victims; v++) {
+                        JobInfo *victim = &ctx->queue[victims[v]];
+
+                        if (p_worker->sock_fd >= 0) {
+                            JobKillPayload kp;
+                            kp.job_id = htonl(victim->id);
+                            send_msg(p_worker->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kp, sizeof(kp));
+                        }
+
+                        p_worker->cores_free += victim->cores_req;
+                        if (p_worker->cores_free > p_worker->cores_total)
+                            p_worker->cores_free = p_worker->cores_total;
+                        p_worker->ram_free_mb += victim->ram_req_mb;
+                        if (p_worker->ram_free_mb > p_worker->ram_total_mb)
+                            p_worker->ram_free_mb = p_worker->ram_total_mb;
+                        p_worker->gpu_free += victim->gpu_req;
+                        if (p_worker->gpu_free > p_worker->gpu_total)
+                            p_worker->gpu_free = p_worker->gpu_total;
+                        if (p_worker->running_jobs > 0)
+                            p_worker->running_jobs--;
+
+                        victim->state = JOB_STATE_QUEUED;
+                        victim->held_by_preemption = true;
+                        victim->preempted_by_p1_job_id = job->id;
+                        victim->assigned_worker_id = -1;
+
+                        scheduler_notify_log_subscribers_eof(ctx, victim->id);
+
+                        log_line("SCHEDULER", "Job %d preempted Job %d on Worker %d",
+                                 job->id, victim->id, p_worker->id);
+
+                        char v_evt[256];
+                        snprintf(v_evt, sizeof(v_evt),
+                                 "[Event] Job %d preempted by Job %d, moved back to QUEUED.",
+                                 victim->id, job->id);
+                        scheduler_broadcast_event_to_user(ctx, victim->user, victim->id, v_evt);
+                    }
+
+                    best = p_worker;
+                    snprintf(reason, sizeof(reason), "preemption on Worker %d", p_worker->id);
+                }
+            }
         }
 
         if (best) {
@@ -1686,6 +1745,14 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
 
 after_dispatch_send: ;
 
+            /* Release hold on all jobs held by this P1 job (Section 10) */
+            for (int q = 0; q < ctx->queue_count; q++) {
+                if (ctx->queue[q].held_by_preemption && ctx->queue[q].preempted_by_p1_job_id == job->id) {
+                    ctx->queue[q].held_by_preemption = false;
+                    ctx->queue[q].preempted_by_p1_job_id = 0;
+                }
+            }
+
             char evt[128];
             if (job->attempts > 0) {
                 snprintf(evt, sizeof(evt), "[Event] Job %d (attempt %d) RUNNING on Worker %d.",
@@ -1695,28 +1762,13 @@ after_dispatch_send: ;
             }
             scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);
         } else {
-            /* No worker qualified for this job directly */
-            WorkerInfo *p_worker = NULL;
-            int victims[MAX_JOB_QUEUE];
-            int num_victims = 0;
-
-            /* Step 5(a): A priority 1 job tries preemption (Section 10 & Section 18) */
-            if (job->prio == 1 || job->effective_prio == 1) {
-                if (scheduler_find_preemption_candidate(ctx, job, &p_worker, victims, &num_victims)) {
-                    (void)p_worker;
-                    (void)victims;
-                    (void)num_victims;
-                }
-            }
-
-            if (!p_worker) {
-                if (ctx->algo == SCHED_ALGO_FIFO) {
-                    /* Under FIFO, the pass stops here: head-of-line blocking */
-                    break;
-                } else {
-                    /* Under PRIORITY, move on to the next job */
-                    continue;
-                }
+            /* No worker qualified for this job (and preemption not possible) */
+            if (ctx->algo == SCHED_ALGO_FIFO) {
+                /* Under FIFO, the pass stops here: head-of-line blocking */
+                break;
+            } else {
+                /* Under PRIORITY, move on to the next job */
+                continue;
             }
         }
     }
