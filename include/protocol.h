@@ -251,6 +251,15 @@ typedef struct {
     uint32_t file_size;
 } __attribute__((packed)) WorkerCacheEntry;
 
+/* Worker Checkpoint Data (Worker <-> Scheduler) */
+typedef struct {
+    int worker_id;
+    int job_id;
+    int checkpoint_num;
+    uint32_t checkpoint_size;
+    /* followed by checkpoint_size bytes of checkpoint data */
+} __attribute__((packed)) WorkerCheckpointDataPayload;
+
 /* Node info item for cluster status */
 typedef struct {
     int id;

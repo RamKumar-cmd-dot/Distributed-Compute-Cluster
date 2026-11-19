@@ -70,6 +70,8 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     memset(ctx->log_subscribers, 0, sizeof(ctx->log_subscribers));
     ctx->num_log_subscribers = 0;
     memset(ctx->worker_caches, 0, sizeof(ctx->worker_caches));
+    memset(ctx->job_checkpoints, 0, sizeof(ctx->job_checkpoints));
+    memset(ctx->job_checkpoint_sizes, 0, sizeof(ctx->job_checkpoint_sizes));
 
     return 0;
 }
@@ -181,6 +183,15 @@ void scheduler_destroy(SchedulerContext *ctx) {
             ctx->worker_caches[i] = NULL;
         }
     }
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    for (int i = 0; i < MAX_JOB_QUEUE; i++) {
+        if (ctx->job_checkpoints[i]) {
+            free(ctx->job_checkpoints[i]);
+            ctx->job_checkpoints[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&ctx->queue_lock);
 }
 
 /* Worker cache tracking (Section 13) */
@@ -251,6 +262,84 @@ void scheduler_worker_clear_cached_hashes(SchedulerContext *ctx, int worker_id) 
             return;
         }
     }
+}
+
+/* Checkpoint store API (Section 14) */
+int scheduler_store_checkpoint(SchedulerContext *ctx, int job_id, int cp_num, const void *data, uint32_t len) {
+    if (!ctx || job_id <= 0) return -1;
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (!job) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        return -1;
+    }
+
+    if (cp_num > 0) {
+        job->latest_checkpoint_num = cp_num;
+    } else if (job->latest_checkpoint_num > 0) {
+        job->latest_checkpoint_num++;
+    } else {
+        job->latest_checkpoint_num = 1;
+    }
+    job->latest_checkpoint_size = len;
+    job->latest_checkpoint_time = time(NULL);
+
+    int idx = job_id - 1;
+    if (idx >= 0 && idx < MAX_JOB_QUEUE) {
+        if (ctx->job_checkpoints[idx]) {
+            free(ctx->job_checkpoints[idx]);
+            ctx->job_checkpoints[idx] = NULL;
+        }
+        if (len > 0 && data) {
+            ctx->job_checkpoints[idx] = malloc(len);
+            if (ctx->job_checkpoints[idx]) {
+                memcpy(ctx->job_checkpoints[idx], data, len);
+                ctx->job_checkpoint_sizes[idx] = len;
+            } else {
+                ctx->job_checkpoint_sizes[idx] = 0;
+            }
+        } else {
+            ctx->job_checkpoint_sizes[idx] = 0;
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+    return 0;
+}
+
+int scheduler_get_checkpoint(SchedulerContext *ctx, int job_id, int *cp_num, char **data_out, uint32_t *len_out) {
+    if (!ctx || job_id <= 0) return -1;
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (!job) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        return -1;
+    }
+
+    if (cp_num) *cp_num = job->latest_checkpoint_num;
+
+    int idx = job_id - 1;
+    if (idx >= 0 && idx < MAX_JOB_QUEUE && ctx->job_checkpoints[idx] && ctx->job_checkpoint_sizes[idx] > 0) {
+        uint32_t sz = ctx->job_checkpoint_sizes[idx];
+        if (len_out) *len_out = sz;
+        if (data_out) {
+            char *buf = malloc(sz);
+            if (buf) {
+                memcpy(buf, ctx->job_checkpoints[idx], sz);
+                *data_out = buf;
+            } else {
+                *data_out = NULL;
+            }
+        }
+    } else {
+        if (len_out) *len_out = 0;
+        if (data_out) *data_out = NULL;
+    }
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+    return 0;
 }
 
 void scheduler_trigger_scheduling(SchedulerContext *ctx) {
@@ -907,6 +996,8 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
     resp_out->cpu_time_sec = found->cpu_time_sec;
     resp_out->exit_code = htonl(found->exit_code);
     snprintf(resp_out->diagnosis, sizeof(resp_out->diagnosis), "%s", found->diagnosis);
+    resp_out->latest_checkpoint_num = htonl(found->latest_checkpoint_num);
+    resp_out->latest_checkpoint_size = htonl(found->latest_checkpoint_size);
 
     pthread_mutex_unlock(&ctx->queue_lock);
     return STATUS_OK;
@@ -1310,6 +1401,34 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             bool is_cached = (!is_path && job->binary_hash[0] != '\0') &&
                              scheduler_worker_has_cached_hash(ctx, best->id, job->binary_hash);
 
+            /* Check if this job has a saved checkpoint (Section 14 & Section 18) */
+            int cp_idx = job->id - 1;
+            bool has_cp = (cp_idx >= 0 && cp_idx < MAX_JOB_QUEUE &&
+                           ctx->job_checkpoints[cp_idx] != NULL &&
+                           ctx->job_checkpoint_sizes[cp_idx] > 0);
+            uint32_t cp_sz = has_cp ? ctx->job_checkpoint_sizes[cp_idx] : 0;
+            const char *cp_bytes = has_cp ? ctx->job_checkpoints[cp_idx] : NULL;
+
+            /* Section 18: Step 1 - Send saved checkpoint first, if the job has one */
+            if (has_cp && cp_sz > 0) {
+                size_t cp_msg_len = sizeof(WorkerCheckpointDataPayload) + cp_sz;
+                char *cp_msg_buf = malloc(cp_msg_len);
+                if (cp_msg_buf) {
+                    WorkerCheckpointDataPayload cp_hdr;
+                    memset(&cp_hdr, 0, sizeof(cp_hdr));
+                    cp_hdr.worker_id = htonl(best->id);
+                    cp_hdr.job_id = htonl(job->id);
+                    cp_hdr.checkpoint_num = htonl(job->latest_checkpoint_num);
+                    cp_hdr.checkpoint_size = htonl(cp_sz);
+                    memcpy(cp_msg_buf, &cp_hdr, sizeof(cp_hdr));
+                    memcpy(cp_msg_buf + sizeof(cp_hdr), cp_bytes, cp_sz);
+                    send_msg(best->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, cp_msg_buf, (uint32_t)cp_msg_len);
+                    free(cp_msg_buf);
+                }
+                log_line("SCHEDULER", "Job %d: sent checkpoint #%d (%u bytes) -> Worker %d",
+                         job->id, job->latest_checkpoint_num, cp_sz, best->id);
+            }
+
             JobDispatchPayload dp;
             memset(&dp, 0, sizeof(dp));
             dp.job_id = htonl(job->id);
@@ -1322,12 +1441,27 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             dp.time_sec = htonl(job->time_limit_sec);
             dp.is_cached = is_cached;
             dp.is_path_command = is_path;
+            dp.has_checkpoint = has_cp;
+            dp.checkpoint_size = htonl(cp_sz);
 
             log_line("SCHEDULER", "Job %d -> Worker %d (%s)", job->id, best->id, reason);
 
             if (is_cached) {
                 dp.binary_file_size = 0;
-                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                if (has_cp && cp_sz > 0) {
+                    size_t total_len = sizeof(JobDispatchPayload) + cp_sz;
+                    char *buf = malloc(total_len);
+                    if (buf) {
+                        memcpy(buf, &dp, sizeof(dp));
+                        memcpy(buf + sizeof(JobDispatchPayload), cp_bytes, cp_sz);
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, buf, (uint32_t)total_len);
+                        free(buf);
+                    } else {
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                    }
+                } else {
+                    send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                }
                 log_line("SCHEDULER", "Job %d: %s already cached (sha1 %s) on Worker %d, not sending",
                          job->id, job->binary_path, job->binary_hash, best->id);
             } else if (!is_path && job->binary_hash[0] != '\0') {
@@ -1338,13 +1472,16 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
                     if (fstat(bfd, &st) == 0 && st.st_size > 0) {
                         uint32_t bin_size = (uint32_t)st.st_size;
                         dp.binary_file_size = htonl(bin_size);
-                        size_t total_len = sizeof(JobDispatchPayload) + bin_size;
+                        size_t total_len = sizeof(JobDispatchPayload) + bin_size + (has_cp ? cp_sz : 0);
                         char *buf = malloc(total_len);
                         if (buf) {
                             memcpy(buf, &dp, sizeof(dp));
                             ssize_t rd = read(bfd, buf + sizeof(JobDispatchPayload), bin_size);
                             close(bfd);
                             if (rd == (ssize_t)bin_size) {
+                                if (has_cp && cp_sz > 0) {
+                                    memcpy(buf + sizeof(JobDispatchPayload) + bin_size, cp_bytes, cp_sz);
+                                }
                                 send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, buf, (uint32_t)total_len);
                                 free(buf);
                                 if (job->binary_hash[0] != '\0') {
@@ -1364,14 +1501,40 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
                 }
                 /* Fallback without payload if file couldn't be read or for test harness */
                 dp.binary_file_size = 0;
-                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                if (has_cp && cp_sz > 0) {
+                    size_t total_len = sizeof(JobDispatchPayload) + cp_sz;
+                    char *buf = malloc(total_len);
+                    if (buf) {
+                        memcpy(buf, &dp, sizeof(dp));
+                        memcpy(buf + sizeof(JobDispatchPayload), cp_bytes, cp_sz);
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, buf, (uint32_t)total_len);
+                        free(buf);
+                    } else {
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                    }
+                } else {
+                    send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                }
                 if (job->binary_hash[0] != '\0') {
                     scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
                 }
             } else {
                 /* Bare PATH command (no transfer) */
                 dp.binary_file_size = 0;
-                send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                if (has_cp && cp_sz > 0) {
+                    size_t total_len = sizeof(JobDispatchPayload) + cp_sz;
+                    char *buf = malloc(total_len);
+                    if (buf) {
+                        memcpy(buf, &dp, sizeof(dp));
+                        memcpy(buf + sizeof(JobDispatchPayload), cp_bytes, cp_sz);
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, buf, (uint32_t)total_len);
+                        free(buf);
+                    } else {
+                        send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                    }
+                } else {
+                    send_msg(best->sock_fd, MSG_WORKER_JOB_DISPATCH, STATUS_OK, &dp, sizeof(dp));
+                }
             }
 
 after_dispatch_send: ;
@@ -1604,6 +1767,52 @@ static void handle_worker_session(SchedulerContext *ctx, int worker_id, int sock
                     }
                     pthread_mutex_unlock(&ctx->queue_lock);
                     scheduler_trigger_scheduling(ctx);
+                }
+                break;
+            }
+            case MSG_WORKER_CHECKPOINT_DATA: {
+                if (payload && hdr.payload_len >= sizeof(WorkerCheckpointDataPayload)) {
+                    WorkerCheckpointDataPayload *cp = (WorkerCheckpointDataPayload *)payload;
+                    int jid = ntohl(cp->job_id);
+                    if (jid <= 0 || jid > 1000000) jid = cp->job_id;
+                    int cp_num = ntohl(cp->checkpoint_num);
+                    if (cp_num < 0 || cp_num > 1000000) cp_num = cp->checkpoint_num;
+                    uint32_t cp_sz = ntohl(cp->checkpoint_size);
+                    if (cp_sz > 10000000) cp_sz = cp->checkpoint_size;
+
+                    const char *data = (const char *)payload + sizeof(WorkerCheckpointDataPayload);
+                    if (hdr.payload_len >= sizeof(WorkerCheckpointDataPayload) + cp_sz) {
+                        if (cp_num <= 0 && cp_sz > 0) {
+                            int dummy_val = 0, parsed_cp = 0;
+                            if (sscanf(data, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
+                                cp_num = parsed_cp;
+                            } else if (sscanf(data, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
+                                cp_num = parsed_cp;
+                            }
+                        }
+                        scheduler_store_checkpoint(ctx, jid, cp_num, data, cp_sz);
+                        log_line("SCHEDULER", "Job %d: checkpoint #%d received (%u bytes) from Worker %d",
+                                 jid, cp_num, cp_sz, worker_id);
+                    }
+                } else if (payload && hdr.payload_len >= 8) {
+                    int jid = ntohl(*(int *)payload);
+                    if (jid <= 0 || jid > 1000000) jid = *(int *)payload;
+                    uint32_t cp_sz = ntohl(*(uint32_t *)((char *)payload + 4));
+                    if (cp_sz > 10000000) cp_sz = *(uint32_t *)((char *)payload + 4);
+                    if (hdr.payload_len >= 8 + cp_sz) {
+                        const char *data = (const char *)payload + 8;
+                        int cp_num = 0, dummy_val = 0, parsed_cp = 0;
+                        if (cp_sz > 0) {
+                            if (sscanf(data, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
+                                cp_num = parsed_cp;
+                            } else if (sscanf(data, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
+                                cp_num = parsed_cp;
+                            }
+                        }
+                        scheduler_store_checkpoint(ctx, jid, cp_num, data, cp_sz);
+                        log_line("SCHEDULER", "Job %d: checkpoint #%d received (%u bytes) from Worker %d",
+                                 jid, cp_num, cp_sz, worker_id);
+                    }
                 }
                 break;
             }

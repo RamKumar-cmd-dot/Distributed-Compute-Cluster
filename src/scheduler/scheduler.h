@@ -68,6 +68,10 @@ typedef struct {
 
     /* Worker cache tracking (Section 13) */
     WorkerCacheList *worker_caches[MAX_WORKERS];
+
+    /* Checkpoint store (Section 14) */
+    char *job_checkpoints[MAX_JOB_QUEUE];
+    uint32_t job_checkpoint_sizes[MAX_JOB_QUEUE];
 } SchedulerContext;
 
 /* Core scheduler API */
@@ -108,5 +112,9 @@ bool scheduler_worker_has_cached_hash(const SchedulerContext *ctx, int worker_id
 void scheduler_worker_add_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash);
 void scheduler_worker_remove_cached_hash(SchedulerContext *ctx, int worker_id, const char *hash);
 void scheduler_worker_clear_cached_hashes(SchedulerContext *ctx, int worker_id);
+
+/* Checkpoint store API (Section 14) */
+int scheduler_store_checkpoint(SchedulerContext *ctx, int job_id, int cp_num, const void *data, uint32_t len);
+int scheduler_get_checkpoint(SchedulerContext *ctx, int job_id, int *cp_num, char **data_out, uint32_t *len_out);
 
 #endif /* OSN_SCHEDULER_H */
