@@ -134,6 +134,7 @@ typedef struct {
     bool is_cron_spawned;
     int cron_template_id;
     bool held_by_preemption;    /* Hold until P1 job starts */
+    int preempted_by_p1_job_id; /* ID of P1 job that caused preemption */
 } JobInfo;
 
 /* Recurring (Cron) Template */
