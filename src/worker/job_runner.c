@@ -17,6 +17,7 @@
 #include <libgen.h>
 #include <dirent.h>
 #include <time.h>
+#include <pwd.h>
 #if defined(__APPLE__)
 #include <libkern/OSByteOrder.h>
 #define htobe64(x) OSSwapHostToBigInt64(x)
@@ -168,6 +169,85 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     int ret = send_msg(ctx->sock_fd, MSG_WORKER_HEARTBEAT, STATUS_OK, buf, (uint32_t)total_payload_len);
     free(buf);
     return ret;
+}
+
+int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const WorkerCheckpointDataPayload *payload, uint32_t total_len) {
+    if (!payload || total_len < sizeof(WorkerCheckpointDataPayload)) {
+        return -1;
+    }
+
+    int job_id = ntohl(payload->job_id);
+    if (job_id <= 0 || job_id > 1000000) job_id = payload->job_id;
+
+    int cp_num = ntohl(payload->checkpoint_num);
+    if (cp_num < 0 || cp_num > 1000000) cp_num = payload->checkpoint_num;
+
+    uint32_t cp_sz = ntohl(payload->checkpoint_size);
+    if (cp_sz > 10000000) cp_sz = payload->checkpoint_size;
+
+    if (total_len < sizeof(WorkerCheckpointDataPayload) + cp_sz) {
+        return -1;
+    }
+
+    const char *data = (const char *)payload + sizeof(WorkerCheckpointDataPayload);
+
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx ? ctx->id : 0);
+    log_line(tag, "Job %d: Received checkpoint #%d (%u bytes) from scheduler",
+             job_id, cp_num, cp_sz);
+
+    /* Ensure job checkpoint directory exists (Section 14) */
+    setup_job_checkpoint_dir(job_id);
+
+    char cp_dir[512];
+    snprintf(cp_dir, sizeof(cp_dir), "/tmp/osn_job_%d/checkpoint", job_id);
+
+    char tmp_state[1024];
+    char final_state[1024];
+    snprintf(tmp_state, sizeof(tmp_state), "%s/state.tmp", cp_dir);
+    snprintf(final_state, sizeof(final_state), "%s/state", cp_dir);
+
+    int fd = open(tmp_state, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        if (cp_sz > 0 && data) {
+            ssize_t written = 0;
+            while ((size_t)written < cp_sz) {
+                ssize_t w = write(fd, data + written, cp_sz - written);
+                if (w <= 0) break;
+                written += w;
+            }
+        }
+        close(fd);
+        rename(tmp_state, final_state);
+        chmod(final_state, 0666);
+
+        if (geteuid() == 0) {
+            struct passwd *pw = getpwnam("nobody");
+            if (pw) {
+                if (chown(final_state, pw->pw_uid, pw->pw_gid) < 0) {
+                    /* continue */
+                }
+            }
+        }
+    }
+
+    /* If job is already active in manager, update its metadata */
+    if (jm) {
+        for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+            if (jm->jobs[i].job_id == job_id) {
+                jm->jobs[i].latest_checkpoint_num = cp_num;
+                struct stat st;
+                if (stat(final_state, &st) == 0) {
+                    jm->jobs[i].last_cp_mtime = st.st_mtime;
+                    jm->jobs[i].last_cp_mtime_nsec = st.st_mtim.tv_nsec;
+                    jm->jobs[i].last_cp_size = st.st_size;
+                }
+                break;
+            }
+        }
+    }
+
+    return 0;
 }
 
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch, uint32_t total_payload_len) {
@@ -389,6 +469,17 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->cancelled = false;
     aj->log_offset = 0;
     aj->last_tail_ms = get_time_ms();
+    aj->last_cp_check_ms = get_time_ms();
+
+    /* If checkpoint already placed by scheduler, track initial mtime (Section 14) */
+    char init_state[1024];
+    snprintf(init_state, sizeof(init_state), "/tmp/osn_job_%d/checkpoint/state", job_id);
+    struct stat init_st;
+    if (stat(init_state, &init_st) == 0) {
+        aj->last_cp_mtime = init_st.st_mtime;
+        aj->last_cp_mtime_nsec = init_st.st_mtim.tv_nsec;
+        aj->last_cp_size = init_st.st_size;
+    }
     jm->count++;
 
     /* Mark program as used when job starts from it (Section 13) */

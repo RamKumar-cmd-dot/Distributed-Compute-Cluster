@@ -201,6 +201,9 @@ static void run_worker_loop(WorkerContext *ctx) {
             if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
                 hdr.payload_len >= sizeof(JobDispatchPayload)) {
                 job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload, hdr.payload_len);
+            } else if (hdr.msg_type == MSG_WORKER_CHECKPOINT_DATA && payload &&
+                       hdr.payload_len >= sizeof(WorkerCheckpointDataPayload)) {
+                job_manager_handle_checkpoint_data(&g_job_mgr, ctx, (WorkerCheckpointDataPayload *)payload, hdr.payload_len);
             } else if (hdr.msg_type == MSG_WORKER_JOB_KILL && payload &&
                        hdr.payload_len >= sizeof(JobKillPayload)) {
                 JobKillPayload *kp = (JobKillPayload *)payload;

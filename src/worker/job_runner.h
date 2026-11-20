@@ -27,6 +27,11 @@ typedef struct {
     uint64_t last_tail_ms;     /* Timestamp (ms) when output was last read */
     JobTelemetry last_telemetry; /* Live OS resource telemetry */
     uint32_t peak_ram_mb;      /* Peak RAM observed during lifetime */
+    time_t last_cp_mtime;      /* File modification time of checkpoint */
+    long last_cp_mtime_nsec;   /* Sub-second mtime */
+    off_t last_cp_size;        /* Checkpoint file size */
+    int latest_checkpoint_num; /* Current checkpoint number */
+    uint64_t last_cp_check_ms; /* Timestamp (ms) of last checkpoint stat */
 } ActiveJob;
 
 typedef struct {
@@ -36,6 +41,7 @@ typedef struct {
 
 void job_manager_init(JobManager *jm);
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch, uint32_t total_payload_len);
+int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const WorkerCheckpointDataPayload *payload, uint32_t total_len);
 int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id);
 int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id);
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
