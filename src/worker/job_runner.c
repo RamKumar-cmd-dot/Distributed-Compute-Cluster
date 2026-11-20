@@ -130,6 +130,96 @@ void job_manager_stream_output(JobManager *jm, WorkerContext *ctx) {
     }
 }
 
+void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx) {
+    if (!jm || !ctx || ctx->sock_fd < 0) return;
+
+    uint64_t now_ms = get_time_ms();
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (!aj->is_running) continue;
+
+        if (now_ms - aj->last_cp_check_ms < 200) {
+            continue;
+        }
+        aj->last_cp_check_ms = now_ms;
+
+        char state_path[1024];
+        snprintf(state_path, sizeof(state_path), "/tmp/osn_job_%d/checkpoint/state", aj->job_id);
+
+        struct stat st;
+        if (stat(state_path, &st) != 0) {
+            continue;
+        }
+
+        bool modified = false;
+        if (st.st_mtime != aj->last_cp_mtime ||
+            st.st_mtim.tv_nsec != aj->last_cp_mtime_nsec ||
+            st.st_size != aj->last_cp_size) {
+            modified = true;
+        }
+
+        if (!modified) {
+            continue;
+        }
+
+        aj->last_cp_mtime = st.st_mtime;
+        aj->last_cp_mtime_nsec = st.st_mtim.tv_nsec;
+        aj->last_cp_size = st.st_size;
+
+        int fd = open(state_path, O_RDONLY);
+        if (fd < 0) continue;
+
+        size_t file_sz = (size_t)st.st_size;
+        char *data_buf = malloc(file_sz + 1);
+        if (!data_buf) {
+            close(fd);
+            continue;
+        }
+
+        ssize_t n = read(fd, data_buf, file_sz);
+        close(fd);
+
+        if (n <= 0) {
+            free(data_buf);
+            continue;
+        }
+        data_buf[n] = '\0';
+
+        int dummy_val = 0, parsed_cp = 0;
+        if (sscanf(data_buf, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
+            aj->latest_checkpoint_num = parsed_cp;
+        } else if (sscanf(data_buf, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
+            aj->latest_checkpoint_num = parsed_cp;
+        } else if (aj->latest_checkpoint_num > 0) {
+            aj->latest_checkpoint_num++;
+        } else {
+            aj->latest_checkpoint_num = 1;
+        }
+
+        size_t total_len = sizeof(WorkerCheckpointDataPayload) + (size_t)n;
+        char *pkt = malloc(total_len);
+        if (pkt) {
+            WorkerCheckpointDataPayload *cp_hdr = (WorkerCheckpointDataPayload *)pkt;
+            cp_hdr->worker_id = htonl(ctx->id);
+            cp_hdr->job_id = htonl(aj->job_id);
+            cp_hdr->checkpoint_num = htonl(aj->latest_checkpoint_num);
+            cp_hdr->checkpoint_size = htonl((uint32_t)n);
+            memcpy(pkt + sizeof(WorkerCheckpointDataPayload), data_buf, (size_t)n);
+
+            send_msg(ctx->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, pkt, (uint32_t)total_len);
+            free(pkt);
+
+            log_line(tag, "Job %d: Sent checkpoint #%d (%zd bytes) to scheduler",
+                     aj->job_id, aj->latest_checkpoint_num, n);
+        }
+
+        free(data_buf);
+    }
+}
+
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     if (!ctx || ctx->sock_fd < 0) return -1;
 

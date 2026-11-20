@@ -45,6 +45,7 @@ int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const
 int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id);
 int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id);
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
+void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);

@@ -218,6 +218,7 @@ static void run_worker_loop(WorkerContext *ctx) {
         /* Check again after socket events */
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
         job_manager_stream_output(&g_job_mgr, ctx);
+        job_manager_check_checkpoints(&g_job_mgr, ctx);
 
         /* Send heartbeat every 2 seconds with CPU load and per-job telemetry (Section 4C & 5D) */
         time_t now = time(NULL);
