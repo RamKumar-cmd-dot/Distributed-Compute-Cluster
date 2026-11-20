@@ -626,6 +626,63 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     return -1;
 }
 
+int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
+    if (!jm || !ctx) return -1;
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        ActiveJob *aj = &jm->jobs[i];
+        if (aj->is_running && aj->job_id == job_id) {
+            log_line(tag, "Migrating Job %d (PID %d): Sending SIGTERM...", aj->job_id, aj->pid);
+
+            /* Step 1: Send SIGTERM to give the process a chance to save final checkpoint (Section 14) */
+            kill(aj->pid, SIGTERM);
+
+            /* Step 2: Wait up to 2.0 seconds for clean exit or final checkpoint */
+            uint64_t start_wait = get_time_ms();
+            bool exited = false;
+            int status = 0;
+
+            while (get_time_ms() - start_wait < 2000) {
+                pid_t res = waitpid(aj->pid, &status, WNOHANG);
+                if (res == aj->pid) {
+                    exited = true;
+                    break;
+                }
+                /* Stream any logs produced during exit */
+                job_manager_stream_output_for_job(aj, ctx);
+                /* Check and transmit updated checkpoint to scheduler */
+                job_manager_check_checkpoints(jm, ctx);
+                usleep(50000); /* 50 ms */
+            }
+
+            /* Step 3: If not exited within 2 seconds, send SIGKILL (Section 14) */
+            if (!exited) {
+                log_line(tag, "Job %d did not exit within 2 seconds of SIGTERM; sending SIGKILL...", aj->job_id);
+                kill(aj->pid, SIGKILL);
+                waitpid(aj->pid, &status, 0);
+            }
+
+            /* Final check and send for any last checkpoint written */
+            job_manager_check_checkpoints(jm, ctx);
+            job_manager_stream_output_for_job(aj, ctx);
+
+            /* Clean up directory on this worker */
+            cleanup_job_directory(aj->job_id);
+
+            aj->is_running = false;
+            jm->count--;
+
+            log_line(tag, "Job %d stopped for migration and cleaned up.", aj->job_id);
+            return 0;
+        }
+    }
+
+    log_line(tag, "Cannot migrate Job %d: job not found or not running.", job_id);
+    return -1;
+}
+
 int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     return job_manager_cancel_job(jm, ctx, job_id);
 }

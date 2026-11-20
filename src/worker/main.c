@@ -210,6 +210,12 @@ static void run_worker_loop(WorkerContext *ctx) {
                 int kill_jid = ntohl(kp->job_id);
                 if (kill_jid <= 0) kill_jid = kp->job_id;
                 job_manager_cancel_job(&g_job_mgr, ctx, kill_jid);
+            } else if (hdr.msg_type == MSG_WORKER_JOB_MIGRATE_CMD && payload &&
+                       hdr.payload_len >= sizeof(JobMigrateCmdPayload)) {
+                JobMigrateCmdPayload *mp = (JobMigrateCmdPayload *)payload;
+                int mig_jid = ntohl(mp->job_id);
+                if (mig_jid <= 0) mig_jid = mp->job_id;
+                job_manager_migrate_job(&g_job_mgr, ctx, mig_jid);
             }
 
             if (payload) free(payload);

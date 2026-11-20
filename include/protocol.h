@@ -230,6 +230,11 @@ typedef struct {
     int job_id;
 } __attribute__((packed)) JobKillPayload;
 
+/* Worker Job Migrate (Scheduler -> Worker) */
+typedef struct {
+    int job_id;
+} __attribute__((packed)) JobMigrateCmdPayload;
+
 /* Worker Cache Miss (Worker -> Scheduler) */
 typedef struct {
     int worker_id;
