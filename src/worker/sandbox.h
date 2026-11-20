@@ -16,4 +16,10 @@
 int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_command,
                         int time_limit_sec, int ram_mb);
 
+/*
+ * Section 14: Creates /tmp/osn_job_<JobID>/checkpoint/ directory,
+ * sets permissions and chowns to 'nobody' if root.
+ */
+int setup_job_checkpoint_dir(int job_id);
+
 #endif /* OSN_WORKER_SANDBOX_H */

@@ -42,6 +42,42 @@ static int copy_binary_file(const char *src, const char *dst) {
     return 0;
 }
 
+int setup_job_checkpoint_dir(int job_id) {
+    char job_dir[256];
+    snprintf(job_dir, sizeof(job_dir), "/tmp/osn_job_%d", job_id);
+    if (mkdir(job_dir, 0755) < 0 && errno != EEXIST) {
+        return -1;
+    }
+
+    char cp_dir[512];
+    snprintf(cp_dir, sizeof(cp_dir), "%s/checkpoint", job_dir);
+    if (mkdir(cp_dir, 0777) < 0 && errno != EEXIST) {
+        return -1;
+    }
+    chmod(cp_dir, 0777);
+
+    if (geteuid() == 0) {
+        struct passwd *pw = getpwnam("nobody");
+        if (pw) {
+            if (chown(job_dir, pw->pw_uid, pw->pw_gid) < 0) {
+                /* continue */
+            }
+            if (chown(cp_dir, pw->pw_uid, pw->pw_gid) < 0) {
+                /* continue */
+            }
+            char state_file[1024];
+            snprintf(state_file, sizeof(state_file), "%s/state", cp_dir);
+            if (access(state_file, F_OK) == 0) {
+                if (chown(state_file, pw->pw_uid, pw->pw_gid) < 0) {
+                    /* continue */
+                }
+                chmod(state_file, 0666);
+            }
+        }
+    }
+    return 0;
+}
+
 int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_command,
                         int time_limit_sec, int ram_mb) {
     char job_dir[256];
@@ -51,6 +87,12 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
     if (mkdir(job_dir, 0755) < 0 && errno != EEXIST) {
         return -1;
     }
+
+    /* Section 14: Ensure checkpoint directory exists and configure OSN_CHECKPOINT_DIR */
+    setup_job_checkpoint_dir(job_id);
+    char cp_dir[512];
+    snprintf(cp_dir, sizeof(cp_dir), "%s/checkpoint", job_dir);
+    setenv("OSN_CHECKPOINT_DIR", cp_dir, 1);
 
     char target_bin_path[512] = {0};
     if (!is_path_command && binary_path && binary_path[0] != '\0') {
