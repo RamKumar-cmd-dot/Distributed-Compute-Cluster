@@ -84,6 +84,7 @@ void scheduler_destroy(SchedulerContext *ctx);
 int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, const char *user, JobSubmitRespPayload *resp_out);
 int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPayload *resp_out);
 int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username, char *msg_out, size_t msg_len);
+int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *username, int *from_worker_id_out, int *checkpoint_seq_out, char *msg_out, size_t msg_len);
 void scheduler_trigger_scheduling(SchedulerContext *ctx);
 JobInfo *scheduler_find_job(SchedulerContext *ctx, int job_id);
 void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update);

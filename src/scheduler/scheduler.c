@@ -1097,6 +1097,92 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
     return STATUS_OK;
 }
 
+int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *username, int *from_worker_id_out, int *checkpoint_seq_out, char *msg_out, size_t msg_len) {
+    if (!ctx) return -1;
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (!job) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
+        return STATUS_ERR_NOT_FOUND;
+    }
+
+    if (job->state != JOB_STATE_RUNNING) {
+        JobState st = job->state;
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d is not RUNNING (current state: %s).",
+                             job_id, job_state_str(st));
+        return STATUS_ERR_INVALID_REQ;
+    }
+
+    int from_worker_id = job->assigned_worker_id;
+    int cp_seq = job->latest_checkpoint_num;
+    if (from_worker_id_out) *from_worker_id_out = from_worker_id;
+    if (checkpoint_seq_out) *checkpoint_seq_out = cp_seq;
+
+    char job_owner[MAX_USERNAME_LEN];
+    snprintf(job_owner, sizeof(job_owner), "%s", job->user);
+
+    int worker_sock = -1;
+    if (from_worker_id > 0) {
+        pthread_mutex_lock(&ctx->workers_lock);
+        WorkerInfo *w = scheduler_find_worker_by_id(ctx, from_worker_id);
+        if (w) {
+            w->cores_free += job->cores_req;
+            if (w->cores_free > w->cores_total) w->cores_free = w->cores_total;
+            w->ram_free_mb += job->ram_req_mb;
+            if (w->ram_free_mb > w->ram_total_mb) w->ram_free_mb = w->ram_total_mb;
+            w->gpu_free += job->gpu_req;
+            if (w->gpu_free > w->gpu_total) w->gpu_free = w->gpu_total;
+            if (w->running_jobs > 0) w->running_jobs--;
+            worker_sock = w->sock_fd;
+        }
+        pthread_mutex_unlock(&ctx->workers_lock);
+    }
+
+    /* Move back to QUEUED without costing a retry attempt (Section 14) */
+    job->state = JOB_STATE_QUEUED;
+    job->assigned_worker_id = 0;
+    job->worker_pid = 0;
+    job->queued_time = time(NULL);
+    job->migrated_from_worker_id = from_worker_id;
+
+    pthread_mutex_unlock(&ctx->queue_lock);
+
+    /* Send MSG_WORKER_JOB_MIGRATE_CMD to worker */
+    if (from_worker_id > 0 && worker_sock >= 0) {
+        JobMigrateCmdPayload mp;
+        mp.job_id = htonl(job_id);
+        send_msg(worker_sock, MSG_WORKER_JOB_MIGRATE_CMD, STATUS_OK, &mp, sizeof(mp));
+    }
+
+    /* Terminate any active follow streams for this job on the old worker */
+    scheduler_notify_log_subscribers_eof(ctx, job_id);
+
+    /* Broadcast migration event (Section 14) */
+    char evt[256];
+    snprintf(evt, sizeof(evt), "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
+             job_id, from_worker_id, cp_seq);
+    scheduler_broadcast_event_to_user(ctx, job_owner, job_id, evt);
+    if (username && strcmp(username, job_owner) != 0) {
+        scheduler_broadcast_event_to_user(ctx, username, job_id, evt);
+    }
+
+    log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (migrated off Worker %d, resumes from checkpoint #%d)",
+             job_id, from_worker_id, cp_seq);
+
+    if (msg_out) {
+        snprintf(msg_out, msg_len, "Migrating Job %d off Worker %d. It will resume from checkpoint #%d.",
+                 job_id, from_worker_id, cp_seq);
+    }
+
+    /* Trigger scheduling to place the job on another worker */
+    scheduler_trigger_scheduling(ctx);
+
+    return STATUS_OK;
+}
+
 void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const JobStatusUpdatePayload *update) {
     pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
@@ -1485,10 +1571,24 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
 
         /* Step 3: Resource match (step 2 of the pass).
          * Find workers that are ALIVE, have enough free cores, RAM and GPUs, and aren't DRAINING.
+         * If this job was just migrated, exclude the worker it left, provided another worker qualifies (Section 14).
          */
         WorkerInfo *best = NULL;
         WorkerInfo *runner_up = NULL;
         char reason[128] = "only qualifying worker";
+
+        int other_qualifying = 0;
+        if (job->migrated_from_worker_id > 0) {
+            for (int w = 0; w < ctx->num_workers; w++) {
+                WorkerInfo *wi = &ctx->workers[w];
+                if (wi->id == job->migrated_from_worker_id) continue;
+                if (wi->state != WORKER_STATE_ALIVE) continue;
+                if (wi->cores_free < job->cores_req) continue;
+                if (wi->ram_free_mb < job->ram_req_mb) continue;
+                if (wi->gpu_free < job->gpu_req) continue;
+                other_qualifying++;
+            }
+        }
 
         for (int w = 0; w < ctx->num_workers; w++) {
             WorkerInfo *wi = &ctx->workers[w];
@@ -1496,6 +1596,11 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             if (wi->cores_free < job->cores_req) continue;
             if (wi->ram_free_mb < job->ram_req_mb) continue;
             if (wi->gpu_free < job->gpu_req) continue;
+
+            if (job->migrated_from_worker_id > 0 && other_qualifying > 0 &&
+                wi->id == job->migrated_from_worker_id) {
+                continue;
+            }
 
             if (!best || worker_is_better(ctx, wi, best, job->binary_hash)) {
                 runner_up = best;
@@ -1595,6 +1700,7 @@ static void run_scheduling_pass(SchedulerContext *ctx) {
             job->state = JOB_STATE_RUNNING;
             job->assigned_worker_id = best->id;
             job->start_time = now;
+            job->migrated_from_worker_id = 0;
 
             /* Extract first token of binary_path to check file existence */
             char bin_file[MAX_PATH_LEN];
@@ -2160,6 +2266,37 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                         status = STATUS_ERR_INVALID_REQ;
                     }
                     send_msg(sock_fd, MSG_CANCEL_RESP, status, &cresp, sizeof(cresp));
+                }
+                break;
+            }
+            case MSG_MIGRATE_REQ: {
+                int jid = 0;
+                const char *user = username;
+                if (payload && hdr.payload_len >= sizeof(JobMigrateReqPayload)) {
+                    JobMigrateReqPayload *mreq = (JobMigrateReqPayload *)payload;
+                    jid = ntohl(mreq->job_id);
+                    if (jid <= 0) jid = mreq->job_id;
+                    if (mreq->username[0] != '\0') user = mreq->username;
+                } else if (payload && hdr.payload_len >= sizeof(int)) {
+                    jid = ntohl(*(int *)payload);
+                    if (jid <= 0) jid = *(int *)payload;
+                }
+                if (jid > 0) {
+                    JobMigrateRespPayload mresp;
+                    memset(&mresp, 0, sizeof(mresp));
+                    mresp.job_id = htonl(jid);
+                    int from_w = 0;
+                    int cp_seq = 0;
+                    int ret = scheduler_migrate_job(ctx, jid, user, &from_w, &cp_seq, mresp.message, sizeof(mresp.message));
+                    mresp.from_worker_id = htonl(from_w);
+                    mresp.checkpoint_seq = htonl(cp_seq);
+                    uint16_t status = STATUS_OK;
+                    if (ret == STATUS_ERR_NOT_FOUND) {
+                        status = STATUS_ERR_NOT_FOUND;
+                    } else if (ret != STATUS_OK) {
+                        status = STATUS_ERR_INVALID_REQ;
+                    }
+                    send_msg(sock_fd, MSG_MIGRATE_RESP, status, &mresp, sizeof(mresp));
                 }
                 break;
             }

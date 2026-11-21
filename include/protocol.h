@@ -235,6 +235,19 @@ typedef struct {
     int job_id;
 } __attribute__((packed)) JobMigrateCmdPayload;
 
+/* Job Migration (Client -> Scheduler) */
+typedef struct {
+    int job_id;
+    char username[MAX_USERNAME_LEN];
+} __attribute__((packed)) JobMigrateReqPayload;
+
+typedef struct {
+    int job_id;
+    int from_worker_id;
+    int checkpoint_seq;
+    char message[128];
+} __attribute__((packed)) JobMigrateRespPayload;
+
 /* Worker Cache Miss (Worker -> Scheduler) */
 typedef struct {
     int worker_id;

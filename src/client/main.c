@@ -457,6 +457,12 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
             }
         }
 
+        int cp_num = (int)ntohl(resp->latest_checkpoint_num);
+        uint32_t cp_sz = ntohl(resp->latest_checkpoint_size);
+        if (cp_num > 0) {
+            printf("- Checkpoint: #%d (%u bytes)\n", cp_num, cp_sz);
+        }
+
         if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {
             if (resp->diagnosis[0] != '\0') {
                 printf("[ERROR] Job %d Failed. Diagnosis: %s\n", jid, resp->diagnosis);
@@ -666,6 +672,67 @@ static void handle_cancel_cmd(int sock_fd, const char *username, const char *cmd
     if (payload) free(payload);
 }
 
+/* Section 14: migrate command */
+static void handle_migrate_cmd(int sock_fd, const char *username, const char *cmd_line) {
+    char copy[256];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *saveptr = NULL;
+    strtok_r(copy, " \t", &saveptr); /* "migrate" */
+    char *arg = strtok_r(NULL, " \t", &saveptr);
+    if (!arg) {
+        printf("[Client] Usage: migrate <job_id>\n");
+        return;
+    }
+
+    int job_id = atoi(arg);
+    if (job_id <= 0) {
+        printf("[Client] Error: Invalid job ID '%s'. Must be positive integer.\n", arg);
+        return;
+    }
+
+    JobMigrateReqPayload req;
+    memset(&req, 0, sizeof(req));
+    req.job_id = htonl(job_id);
+    snprintf(req.username, sizeof(req.username), "%s", username);
+
+    if (send_msg(sock_fd, MSG_MIGRATE_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send migrate request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_MIGRATE_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving migrate response.\n");
+        return;
+    }
+
+    if (resp_hdr.status == STATUS_ERR_NOT_FOUND) {
+        printf("[Client] Error: Job %d not found.\n", job_id);
+    } else if (resp_hdr.status != STATUS_OK) {
+        if (payload && resp_hdr.payload_len >= sizeof(JobMigrateRespPayload)) {
+            JobMigrateRespPayload *resp = (JobMigrateRespPayload *)payload;
+            printf("[Client] Error: %s\n", resp->message);
+        } else {
+            printf("[Client] Failed to migrate Job %d (error code %d).\n", job_id, resp_hdr.status);
+        }
+    } else {
+        if (payload && resp_hdr.payload_len >= sizeof(JobMigrateRespPayload)) {
+            JobMigrateRespPayload *resp = (JobMigrateRespPayload *)payload;
+            int from_w = ntohl(resp->from_worker_id);
+            int cp_seq = ntohl(resp->checkpoint_seq);
+            printf("[Client] Migrating Job %d off Worker %d. It will resume from checkpoint #%d.\n",
+                   job_id, from_w, cp_seq);
+        } else {
+            printf("[Client] Migrating Job %d...\n", job_id);
+        }
+    }
+
+    if (payload) free(payload);
+}
+
 /* Stdin buffer for non-blocking line reading */
 static char g_stdin_buf[2048];
 static size_t g_stdin_len = 0;
@@ -830,6 +897,8 @@ int main(int argc, char *argv[]) {
                 handle_logs_cmd(sock_fd, line);
             } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                 handle_cancel_cmd(sock_fd, username, line);
+            } else if (strncmp(line, "migrate", 7) == 0 && (line[7] == ' ' || line[7] == '\t' || line[7] == '\0')) {
+                handle_migrate_cmd(sock_fd, username, line);
             } else if (line[0] != '\0') {
                 printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
             }
@@ -914,6 +983,8 @@ int main(int argc, char *argv[]) {
                     handle_logs_cmd(sock_fd, line);
                 } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                     handle_cancel_cmd(sock_fd, username, line);
+                } else if (strncmp(line, "migrate", 7) == 0 && (line[7] == ' ' || line[7] == '\t' || line[7] == '\0')) {
+                    handle_migrate_cmd(sock_fd, username, line);
                 } else if (line[0] != '\0') {
                     printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
                 }
