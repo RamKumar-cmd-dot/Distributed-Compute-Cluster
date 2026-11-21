@@ -80,6 +80,9 @@ int setup_job_checkpoint_dir(int job_id) {
 
 int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_command,
                         int time_limit_sec, int ram_mb) {
+    /* Put job in its own process group for clean group signaling */
+    setpgid(0, 0);
+
     char job_dir[256];
     snprintf(job_dir, sizeof(job_dir), "/tmp/osn_job_%d", job_id);
 

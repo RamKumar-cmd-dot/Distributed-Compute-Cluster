@@ -595,6 +595,7 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             log_line(tag, "Cancelling Job %d (PID %d)...", aj->job_id, aj->pid);
 
             /* Kill with SIGKILL and reap with waitpid to prevent zombies (Section 5C) */
+            kill(-aj->pid, SIGKILL);
             kill(aj->pid, SIGKILL);
             int status = 0;
             waitpid(aj->pid, &status, 0);
@@ -640,6 +641,7 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             log_line(tag, "Migrating Job %d (PID %d): Sending SIGTERM...", aj->job_id, aj->pid);
 
             /* Step 1: Send SIGTERM to give the process a chance to save final checkpoint (Section 14) */
+            kill(-aj->pid, SIGTERM);
             kill(aj->pid, SIGTERM);
 
             /* Step 2: Wait up to 2.0 seconds for clean exit or final checkpoint */
@@ -663,6 +665,7 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             /* Step 3: If not exited within 2 seconds, send SIGKILL (Section 14) */
             if (!exited) {
                 log_line(tag, "Job %d did not exit within 2 seconds of SIGTERM; sending SIGKILL...", aj->job_id);
+                kill(-aj->pid, SIGKILL);
                 kill(aj->pid, SIGKILL);
                 waitpid(aj->pid, &status, 0);
             }
