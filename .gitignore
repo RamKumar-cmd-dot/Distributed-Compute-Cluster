@@ -37,3 +37,4 @@
 /tests/test_worker_cache
 /tests/test_worker_lru_cache
 /tests/test_worker_checkpoints
+/tests/test_worker_migration_timing
