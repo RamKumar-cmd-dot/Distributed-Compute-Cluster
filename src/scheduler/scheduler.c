@@ -55,6 +55,8 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     ctx->next_worker_id = 1001; /* Worker IDs start at 1001 per spec Section 2B */
     ctx->next_job_id = 1;
     ctx->schedule_epoch = 1;
+    ctx->next_cron_template_id = 1;
+    ctx->num_cron_templates = 0;
 
     pthread_mutex_init(&ctx->workers_lock, NULL);
     pthread_mutex_init(&ctx->clients_lock, NULL);
@@ -785,6 +787,110 @@ int scheduler_submit_job(SchedulerContext *ctx, const JobSubmitReqPayload *req, 
             raw_deps_count = 0;
     }
 
+    int cron_interval = (int)ntohl(req->cron_interval_sec);
+    if (cron_interval <= 0 && (int)req->cron_interval_sec > 0) cron_interval = req->cron_interval_sec;
+    if (cron_interval < 0) cron_interval = 0;
+
+    /* Rule: You can't combine -every with -depends-on (Section 12) */
+    if (cron_interval > 0 && raw_deps_count > 0) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (resp_out) {
+            resp_out->job_id = htonl(-1);
+            resp_out->is_cron = false;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "Cannot combine -every with -depends-on");
+        }
+        return STATUS_ERR_INVALID_REQ;
+    }
+
+    if (cron_interval > 0) {
+        if (ctx->num_cron_templates >= MAX_CRON_TEMPLATES) {
+            pthread_mutex_unlock(&ctx->queue_lock);
+            if (resp_out) {
+                resp_out->job_id = htonl(-1);
+                resp_out->is_cron = true;
+                resp_out->is_waiting = false;
+                snprintf(resp_out->message, sizeof(resp_out->message), "Cron template table full");
+            }
+            return STATUS_ERR_QUEUE_FULL;
+        }
+
+        int tid = ctx->next_cron_template_id++;
+        int tslot = ctx->num_cron_templates++;
+        CronTemplate *tmpl = &ctx->cron_templates[tslot];
+        memset(tmpl, 0, sizeof(*tmpl));
+        tmpl->template_id = tid;
+        tmpl->interval_sec = cron_interval;
+        tmpl->run_count = 0;
+        snprintf(tmpl->user, sizeof(tmpl->user), "%s", user);
+        snprintf(tmpl->binary_path, sizeof(tmpl->binary_path), "%s", req->binary_path);
+        tmpl->cores_req = (int)ntohl(req->cores);
+        if (tmpl->cores_req <= 0) tmpl->cores_req = req->cores;
+        tmpl->ram_req_mb = (int)ntohl(req->ram_mb);
+        if (tmpl->ram_req_mb <= 0) tmpl->ram_req_mb = req->ram_mb;
+        tmpl->time_limit_sec = (int)ntohl(req->time_sec);
+        if (tmpl->time_limit_sec <= 0) tmpl->time_limit_sec = req->time_sec;
+        tmpl->prio = (int)ntohl(req->prio);
+        if (tmpl->prio <= 0) tmpl->prio = req->prio;
+        tmpl->gpu_req = (int)ntohl(req->gpu);
+        if (tmpl->gpu_req < 0) tmpl->gpu_req = req->gpu;
+        tmpl->is_preemptible = req->is_preemptible;
+        tmpl->group_id = group_id;
+        tmpl->active = true;
+        time_t now = time(NULL);
+        tmpl->next_run = now + cron_interval;
+
+        log_line("SCHEDULER", "Cron template %d registered by %s (interval: %ds, command: %s)",
+                 tid, tmpl->user, tmpl->interval_sec, tmpl->binary_path);
+
+        /* First copy goes in immediately (Section 12) */
+        if (ctx->queue_count < MAX_JOB_QUEUE) {
+            tmpl->run_count++;
+            int jid = ctx->next_job_id++;
+            int slot = ctx->queue_count++;
+            JobInfo *j = &ctx->queue[slot];
+            memset(j, 0, sizeof(*j));
+
+            j->id = jid;
+            snprintf(j->user, sizeof(j->user), "%s", tmpl->user);
+            snprintf(j->binary_path, sizeof(j->binary_path), "%s", tmpl->binary_path);
+            snprintf(j->binary_hash, sizeof(j->binary_hash), "%s", req->binary_hash);
+            j->cores_req = tmpl->cores_req;
+            j->ram_req_mb = tmpl->ram_req_mb;
+            j->time_limit_sec = tmpl->time_limit_sec;
+            j->prio = tmpl->prio;
+            j->effective_prio = tmpl->prio;
+            j->gpu_req = tmpl->gpu_req;
+            j->is_preemptible = tmpl->is_preemptible;
+            j->group_id = tmpl->group_id;
+            j->state = JOB_STATE_QUEUED;
+            j->assigned_worker_id = -1;
+            j->attempts = 0;
+            j->submit_time = now;
+            j->queued_time = now;
+            j->is_cron_spawned = true;
+            j->cron_template_id = tid;
+
+            log_line("SCHEDULER", "Cron %d injected Job %d (run #%d)", tid, jid, tmpl->run_count);
+
+            char evt[128];
+            snprintf(evt, sizeof(evt), "[Event] Cron %d injected Job %d (run #%d).", tid, jid, tmpl->run_count);
+            scheduler_broadcast_event_to_user(ctx, tmpl->user, jid, evt);
+
+            pthread_cond_signal(&ctx->schedule_cond);
+        }
+
+        pthread_mutex_unlock(&ctx->queue_lock);
+
+        if (resp_out) {
+            resp_out->job_id = htonl(tid);
+            resp_out->is_cron = true;
+            resp_out->is_waiting = false;
+            snprintf(resp_out->message, sizeof(resp_out->message), "Cron template registered. Template ID: %d", tid);
+        }
+        return STATUS_OK;
+    }
+
     int resolved_deps[MAX_DEPENDENCIES];
     int num_resolved = 0;
 
@@ -998,6 +1104,12 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
     snprintf(resp_out->diagnosis, sizeof(resp_out->diagnosis), "%s", found->diagnosis);
     resp_out->latest_checkpoint_num = htonl(found->latest_checkpoint_num);
     resp_out->latest_checkpoint_size = htonl(found->latest_checkpoint_size);
+    time_t now = time(NULL);
+    uint32_t cp_age = 0;
+    if (found->latest_checkpoint_time > 0 && now >= found->latest_checkpoint_time) {
+        cp_age = (uint32_t)(now - found->latest_checkpoint_time);
+    }
+    resp_out->latest_checkpoint_age_sec = htonl(cp_age);
 
     pthread_mutex_unlock(&ctx->queue_lock);
     return STATUS_OK;
@@ -1932,6 +2044,104 @@ void scheduler_check_worker_heartbeats(SchedulerContext *ctx) {
     }
 }
 
+/* Cron cancellation (Section 12) */
+int scheduler_cancel_cron(SchedulerContext *ctx, int template_id, const char *username, char *msg_out, size_t msg_len) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->queue_lock);
+
+    CronTemplate *found = NULL;
+    for (int i = 0; i < ctx->num_cron_templates; i++) {
+        if (ctx->cron_templates[i].template_id == template_id) {
+            found = &ctx->cron_templates[i];
+            break;
+        }
+    }
+
+    if (!found) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Cron template %d not found.", template_id);
+        return STATUS_ERR_NOT_FOUND;
+    }
+
+    if (!found->active) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (msg_out) snprintf(msg_out, msg_len, "Cron template %d is already cancelled.", template_id);
+        return STATUS_ERR_INVALID_REQ;
+    }
+
+    found->active = false;
+    log_line("SCHEDULER", "Cron %d CANCELLED (requested by %s)", template_id, username ? username : found->user);
+
+    if (msg_out) snprintf(msg_out, msg_len, "Cron template %d cancelled successfully.", template_id);
+    pthread_mutex_unlock(&ctx->queue_lock);
+    return STATUS_OK;
+}
+
+/* Check recurring cron templates and inject due jobs (Section 12) */
+void scheduler_check_cron_templates(SchedulerContext *ctx) {
+    if (!ctx) return;
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&ctx->queue_lock);
+    for (int t = 0; t < ctx->num_cron_templates; t++) {
+        CronTemplate *tmpl = &ctx->cron_templates[t];
+        if (!tmpl->active) continue;
+
+        if (now >= tmpl->next_run) {
+            if (ctx->queue_count >= MAX_JOB_QUEUE) {
+                log_line("SCHEDULER", "Cron %d: Job queue is full, skipping injection", tmpl->template_id);
+                tmpl->next_run = now + tmpl->interval_sec;
+                continue;
+            }
+
+            tmpl->run_count++;
+            int jid = ctx->next_job_id++;
+            int slot = ctx->queue_count++;
+            JobInfo *j = &ctx->queue[slot];
+            memset(j, 0, sizeof(*j));
+
+            j->id = jid;
+            snprintf(j->user, sizeof(j->user), "%s", tmpl->user);
+            snprintf(j->binary_path, sizeof(j->binary_path), "%s", tmpl->binary_path);
+
+            char bin_file[MAX_PATH_LEN];
+            snprintf(bin_file, sizeof(bin_file), "%s", tmpl->binary_path);
+            char *sp = strchr(bin_file, ' ');
+            if (sp) *sp = '\0';
+            if (access(bin_file, R_OK) == 0) {
+                sha1_file(bin_file, j->binary_hash);
+            }
+
+            j->cores_req = tmpl->cores_req;
+            j->ram_req_mb = tmpl->ram_req_mb;
+            j->time_limit_sec = tmpl->time_limit_sec;
+            j->prio = tmpl->prio;
+            j->effective_prio = tmpl->prio;
+            j->gpu_req = tmpl->gpu_req;
+            j->is_preemptible = tmpl->is_preemptible;
+            j->group_id = tmpl->group_id;
+            j->state = JOB_STATE_QUEUED;
+            j->assigned_worker_id = -1;
+            j->attempts = 0;
+            j->submit_time = now;
+            j->queued_time = now;
+            j->is_cron_spawned = true;
+            j->cron_template_id = tmpl->template_id;
+
+            tmpl->next_run = now + tmpl->interval_sec;
+
+            log_line("SCHEDULER", "Cron %d injected Job %d (run #%d)",
+                     tmpl->template_id, jid, tmpl->run_count);
+
+            char evt[128];
+            snprintf(evt, sizeof(evt), "[Event] Cron %d injected Job %d (run #%d).",
+                     tmpl->template_id, jid, tmpl->run_count);
+            scheduler_broadcast_event_to_user(ctx, tmpl->user, jid, evt);
+        }
+    }
+    pthread_mutex_unlock(&ctx->queue_lock);
+}
+
 static void *scheduler_engine_thread_fn(void *arg) {
     SchedulerContext *ctx = (SchedulerContext *)arg;
 
@@ -1948,6 +2158,7 @@ static void *scheduler_engine_thread_fn(void *arg) {
 
         if (!ctx->running) break;
         scheduler_check_worker_heartbeats(ctx);
+        scheduler_check_cron_templates(ctx);
         run_scheduling_pass(ctx);
     }
 
@@ -2297,6 +2508,52 @@ static void handle_client_session(SchedulerContext *ctx, const char *username, i
                         status = STATUS_ERR_INVALID_REQ;
                     }
                     send_msg(sock_fd, MSG_MIGRATE_RESP, status, &mresp, sizeof(mresp));
+                }
+                break;
+            }
+            case MSG_CRON_LIST_REQ: {
+                pthread_mutex_lock(&ctx->queue_lock);
+                int count = ctx->num_cron_templates;
+                size_t resp_size = sizeof(CronListRespPayload) + (size_t)count * sizeof(CronListItem);
+                uint8_t *resp_buf = malloc(resp_size);
+                if (resp_buf) {
+                    CronListRespPayload *lresp = (CronListRespPayload *)resp_buf;
+                    lresp->count = htonl(count);
+                    CronListItem *items = (CronListItem *)(resp_buf + sizeof(CronListRespPayload));
+                    for (int i = 0; i < count; i++) {
+                        CronTemplate *t = &ctx->cron_templates[i];
+                        items[i].template_id = htonl(t->template_id);
+                        items[i].interval_sec = htonl(t->interval_sec);
+                        items[i].run_count = htonl(t->run_count);
+                        snprintf(items[i].user, sizeof(items[i].user), "%s", t->user);
+                        snprintf(items[i].binary_path, sizeof(items[i].binary_path), "%s", t->binary_path);
+                        items[i].active = t->active;
+                    }
+                    send_msg(sock_fd, MSG_CRON_LIST_RESP, STATUS_OK, resp_buf, (uint32_t)resp_size);
+                    free(resp_buf);
+                } else {
+                    send_msg(sock_fd, MSG_CRON_LIST_RESP, STATUS_ERR_GENERIC, NULL, 0);
+                }
+                pthread_mutex_unlock(&ctx->queue_lock);
+                break;
+            }
+            case MSG_CRON_CANCEL_REQ: {
+                if (payload && hdr.payload_len >= sizeof(CronCancelReqPayload)) {
+                    CronCancelReqPayload *creq = (CronCancelReqPayload *)payload;
+                    int tid = ntohl(creq->template_id);
+                    if (tid <= 0) tid = creq->template_id;
+                    const char *user = (creq->username[0] != '\0') ? creq->username : username;
+                    CronCancelRespPayload cresp;
+                    memset(&cresp, 0, sizeof(cresp));
+                    cresp.template_id = htonl(tid);
+                    int ret = scheduler_cancel_cron(ctx, tid, user, cresp.message, sizeof(cresp.message));
+                    uint16_t status = STATUS_OK;
+                    if (ret == STATUS_ERR_NOT_FOUND) {
+                        status = STATUS_ERR_NOT_FOUND;
+                    } else if (ret != STATUS_OK) {
+                        status = STATUS_ERR_INVALID_REQ;
+                    }
+                    send_msg(sock_fd, MSG_CRON_CANCEL_RESP, status, &cresp, sizeof(cresp));
                 }
                 break;
             }

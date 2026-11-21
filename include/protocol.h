@@ -168,6 +168,7 @@ typedef struct {
     char diagnosis[MAX_DIAGNOSIS_LEN];
     int latest_checkpoint_num;
     uint32_t latest_checkpoint_size;
+    uint32_t latest_checkpoint_age_sec;
 } __attribute__((packed)) JobStatusRespPayload;
 
 /* Job Dispatch (Scheduler -> Worker) */
@@ -290,5 +291,35 @@ typedef struct {
     int gpu_total;
     int running_jobs;
 } __attribute__((packed)) NodeStatusItem;
+
+/* Cron Templates Listing (Client <-> Scheduler) */
+typedef struct {
+    char username[MAX_USERNAME_LEN];
+} __attribute__((packed)) CronListReqPayload;
+
+typedef struct {
+    int template_id;
+    int interval_sec;
+    int run_count;
+    char user[MAX_USERNAME_LEN];
+    char binary_path[MAX_PATH_LEN];
+    bool active;
+} __attribute__((packed)) CronListItem;
+
+typedef struct {
+    uint32_t count;
+    /* followed by count * CronListItem */
+} __attribute__((packed)) CronListRespPayload;
+
+/* Cron Cancellation (Client <-> Scheduler) */
+typedef struct {
+    int template_id;
+    char username[MAX_USERNAME_LEN];
+} __attribute__((packed)) CronCancelReqPayload;
+
+typedef struct {
+    int template_id;
+    char message[128];
+} __attribute__((packed)) CronCancelRespPayload;
 
 #endif /* OSN_PROTOCOL_H */
