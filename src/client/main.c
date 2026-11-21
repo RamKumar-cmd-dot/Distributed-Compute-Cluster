@@ -293,6 +293,15 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
         }
     }
 
+    if (cron_interval > 0 && num_deps > 0) {
+        printf("[Client] Error: Cannot combine -every with -depends-on.\n");
+        return;
+    }
+    if (cron_interval < 0) {
+        printf("[Client] Error: -every <seconds> must be a positive integer.\n");
+        return;
+    }
+
     if (cores <= 0) {
         printf("[Client] Error: -cores <num> is required and must be > 0.\n");
         return;
@@ -371,7 +380,8 @@ static void handle_submit_cmd(int sock_fd, const char *username, const char *cmd
             }
             printf("[Client] Job ID assigned: %d\n", jid);
         } else if (resp->is_cron) {
-            printf("[Client] Cron template registered. Template ID: %d\n", jid);
+            printf("[Client] Cron template registered.\n");
+            printf("[Client] Template ID assigned: %d\n", jid);
         } else {
             printf("[Client] Job submitted.\n");
             printf("[Client] Job ID assigned: %d\n", jid);
@@ -459,8 +469,9 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
 
         int cp_num = (int)ntohl(resp->latest_checkpoint_num);
         uint32_t cp_sz = ntohl(resp->latest_checkpoint_size);
+        uint32_t cp_age = ntohl(resp->latest_checkpoint_age_sec);
         if (cp_num > 0) {
-            printf("- Checkpoint: #%d (%u bytes)\n", cp_num, cp_sz);
+            printf("- Checkpoint: #%d (%u bytes, %us ago)\n", cp_num, cp_sz, cp_age);
         }
 
         if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {
@@ -733,6 +744,111 @@ static void handle_migrate_cmd(int sock_fd, const char *username, const char *cm
     if (payload) free(payload);
 }
 
+/* Section 12: crons command */
+static void handle_crons_cmd(int sock_fd) {
+    CronListReqPayload req;
+    memset(&req, 0, sizeof(req));
+
+    if (send_msg(sock_fd, MSG_CRON_LIST_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send cron list request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_CRON_LIST_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving cron list response.\n");
+        return;
+    }
+
+    if (resp_hdr.status != STATUS_OK || !payload || resp_hdr.payload_len < sizeof(CronListRespPayload)) {
+        printf("[Client] Error: Failed to retrieve cron templates.\n");
+        if (payload) free(payload);
+        return;
+    }
+
+    CronListRespPayload *resp = (CronListRespPayload *)payload;
+    uint32_t count = ntohl(resp->count);
+
+    if (count == 0) {
+        printf("--- Cron Templates ---\n");
+        printf("No cron templates registered.\n");
+        free(payload);
+        return;
+    }
+
+    CronListItem *items = (CronListItem *)((uint8_t *)payload + sizeof(CronListRespPayload));
+    printf("--- Cron Templates ---\n");
+    printf("%-4s  %-10s  %-6s  %-10s  %-12s  %s\n", "ID", "Interval", "Runs", "Status", "User", "Command");
+    for (uint32_t i = 0; i < count; i++) {
+        int tid = (int)ntohl(items[i].template_id);
+        if (tid <= 0) tid = items[i].template_id;
+        int iv = (int)ntohl(items[i].interval_sec);
+        if (iv <= 0) iv = items[i].interval_sec;
+        int runs = (int)ntohl(items[i].run_count);
+        if (runs < 0) runs = items[i].run_count;
+        char iv_str[32];
+        snprintf(iv_str, sizeof(iv_str), "%ds", iv);
+        const char *status_str = items[i].active ? "ACTIVE" : "CANCELLED";
+        printf("%-4d  %-10s  %-6d  %-10s  %-12s  %s\n",
+               tid, iv_str, runs, status_str, items[i].user, items[i].binary_path);
+    }
+
+    free(payload);
+}
+
+/* Section 12: cancel-cron command */
+static void handle_cancel_cron_cmd(int sock_fd, const char *username, const char *cmd_line) {
+    char copy[256];
+    strncpy(copy, cmd_line, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = '\0';
+
+    char *saveptr = NULL;
+    strtok_r(copy, " \t", &saveptr); /* "cancel-cron" */
+    char *arg = strtok_r(NULL, " \t", &saveptr);
+    if (!arg) {
+        printf("[Client] Usage: cancel-cron <template_id>\n");
+        return;
+    }
+
+    int tid = atoi(arg);
+    if (tid <= 0) {
+        printf("[Client] Error: Invalid template ID '%s'. Must be positive integer.\n", arg);
+        return;
+    }
+
+    CronCancelReqPayload req;
+    memset(&req, 0, sizeof(req));
+    req.template_id = htonl(tid);
+    snprintf(req.username, sizeof(req.username), "%s", username);
+
+    if (send_msg(sock_fd, MSG_CRON_CANCEL_REQ, STATUS_OK, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "[Client] Failed to send cancel-cron request.\n");
+        return;
+    }
+
+    MsgHeader resp_hdr;
+    void *payload = NULL;
+    if (wait_for_response(sock_fd, MSG_CRON_CANCEL_RESP, &resp_hdr, &payload) < 0) {
+        fprintf(stderr, "[Client] Error receiving cancel-cron response.\n");
+        return;
+    }
+
+    if (resp_hdr.status == STATUS_OK) {
+        CronCancelRespPayload *resp = (CronCancelRespPayload *)payload;
+        printf("[Cron %d] %s\n", tid, (resp && resp->message[0]) ? resp->message : "Cancelled successfully.");
+    } else {
+        CronCancelRespPayload *resp = (CronCancelRespPayload *)payload;
+        if (resp && resp->message[0]) {
+            printf("[Client] Error: %s\n", resp->message);
+        } else {
+            printf("[Client] Error: Failed to cancel cron template %d (status %d).\n", tid, resp_hdr.status);
+        }
+    }
+
+    if (payload) free(payload);
+}
+
 /* Stdin buffer for non-blocking line reading */
 static char g_stdin_buf[2048];
 static size_t g_stdin_len = 0;
@@ -895,10 +1011,14 @@ int main(int argc, char *argv[]) {
                 handle_status_cmd(sock_fd, line);
             } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
                 handle_logs_cmd(sock_fd, line);
+            } else if (strncmp(line, "cancel-cron", 11) == 0 && (line[11] == ' ' || line[11] == '\t' || line[11] == '\0')) {
+                handle_cancel_cron_cmd(sock_fd, username, line);
             } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                 handle_cancel_cmd(sock_fd, username, line);
             } else if (strncmp(line, "migrate", 7) == 0 && (line[7] == ' ' || line[7] == '\t' || line[7] == '\0')) {
                 handle_migrate_cmd(sock_fd, username, line);
+            } else if (strcmp(line, "crons") == 0) {
+                handle_crons_cmd(sock_fd);
             } else if (line[0] != '\0') {
                 printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
             }
@@ -981,10 +1101,14 @@ int main(int argc, char *argv[]) {
                     handle_status_cmd(sock_fd, line);
                 } else if (strncmp(line, "logs", 4) == 0 && (line[4] == ' ' || line[4] == '\t' || line[4] == '\0')) {
                     handle_logs_cmd(sock_fd, line);
+                } else if (strncmp(line, "cancel-cron", 11) == 0 && (line[11] == ' ' || line[11] == '\t' || line[11] == '\0')) {
+                    handle_cancel_cron_cmd(sock_fd, username, line);
                 } else if (strncmp(line, "cancel", 6) == 0 && (line[6] == ' ' || line[6] == '\t' || line[6] == '\0')) {
                     handle_cancel_cmd(sock_fd, username, line);
                 } else if (strncmp(line, "migrate", 7) == 0 && (line[7] == ' ' || line[7] == '\t' || line[7] == '\0')) {
                     handle_migrate_cmd(sock_fd, username, line);
+                } else if (strcmp(line, "crons") == 0) {
+                    handle_crons_cmd(sock_fd);
                 } else if (line[0] != '\0') {
                     printf("[Client] Unknown command: '%s'. Type 'help' for available commands.\n", line);
                 }
