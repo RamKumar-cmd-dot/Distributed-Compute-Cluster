@@ -47,6 +47,7 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id);
 int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id);
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx);
 void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx);
+void job_manager_check_checkpoint_for_job(ActiveJob *aj, WorkerContext *ctx, bool force_check);
 void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);

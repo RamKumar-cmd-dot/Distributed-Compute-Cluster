@@ -130,93 +130,96 @@ void job_manager_stream_output(JobManager *jm, WorkerContext *ctx) {
     }
 }
 
-void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx) {
-    if (!jm || !ctx || ctx->sock_fd < 0) return;
+void job_manager_check_checkpoint_for_job(ActiveJob *aj, WorkerContext *ctx, bool force_check) {
+    if (!aj || !aj->is_running || !ctx || ctx->sock_fd < 0) return;
 
     uint64_t now_ms = get_time_ms();
-    char tag[32];
-    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+    if (!force_check && (now_ms - aj->last_cp_check_ms < 200)) {
+        return;
+    }
+    aj->last_cp_check_ms = now_ms;
 
-    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-        ActiveJob *aj = &jm->jobs[i];
-        if (!aj->is_running) continue;
+    char state_path[1024];
+    snprintf(state_path, sizeof(state_path), "/tmp/osn_job_%d/checkpoint/state", aj->job_id);
 
-        if (now_ms - aj->last_cp_check_ms < 200) {
-            continue;
-        }
-        aj->last_cp_check_ms = now_ms;
+    struct stat st;
+    if (stat(state_path, &st) != 0) {
+        return;
+    }
 
-        char state_path[1024];
-        snprintf(state_path, sizeof(state_path), "/tmp/osn_job_%d/checkpoint/state", aj->job_id);
+    bool modified = false;
+    if (st.st_mtime != aj->last_cp_mtime ||
+        st.st_mtim.tv_nsec != aj->last_cp_mtime_nsec ||
+        st.st_size != aj->last_cp_size) {
+        modified = true;
+    }
 
-        struct stat st;
-        if (stat(state_path, &st) != 0) {
-            continue;
-        }
+    if (!modified) {
+        return;
+    }
 
-        bool modified = false;
-        if (st.st_mtime != aj->last_cp_mtime ||
-            st.st_mtim.tv_nsec != aj->last_cp_mtime_nsec ||
-            st.st_size != aj->last_cp_size) {
-            modified = true;
-        }
+    aj->last_cp_mtime = st.st_mtime;
+    aj->last_cp_mtime_nsec = st.st_mtim.tv_nsec;
+    aj->last_cp_size = st.st_size;
 
-        if (!modified) {
-            continue;
-        }
+    int fd = open(state_path, O_RDONLY);
+    if (fd < 0) return;
 
-        aj->last_cp_mtime = st.st_mtime;
-        aj->last_cp_mtime_nsec = st.st_mtim.tv_nsec;
-        aj->last_cp_size = st.st_size;
-
-        int fd = open(state_path, O_RDONLY);
-        if (fd < 0) continue;
-
-        size_t file_sz = (size_t)st.st_size;
-        char *data_buf = malloc(file_sz + 1);
-        if (!data_buf) {
-            close(fd);
-            continue;
-        }
-
-        ssize_t n = read(fd, data_buf, file_sz);
+    size_t file_sz = (size_t)st.st_size;
+    char *data_buf = malloc(file_sz + 1);
+    if (!data_buf) {
         close(fd);
+        return;
+    }
 
-        if (n <= 0) {
-            free(data_buf);
-            continue;
-        }
-        data_buf[n] = '\0';
+    ssize_t n = read(fd, data_buf, file_sz);
+    close(fd);
 
-        int dummy_val = 0, parsed_cp = 0;
-        if (sscanf(data_buf, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
-            aj->latest_checkpoint_num = parsed_cp;
-        } else if (sscanf(data_buf, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
-            aj->latest_checkpoint_num = parsed_cp;
-        } else if (aj->latest_checkpoint_num > 0) {
-            aj->latest_checkpoint_num++;
-        } else {
-            aj->latest_checkpoint_num = 1;
-        }
-
-        size_t total_len = sizeof(WorkerCheckpointDataPayload) + (size_t)n;
-        char *pkt = malloc(total_len);
-        if (pkt) {
-            WorkerCheckpointDataPayload *cp_hdr = (WorkerCheckpointDataPayload *)pkt;
-            cp_hdr->worker_id = htonl(ctx->id);
-            cp_hdr->job_id = htonl(aj->job_id);
-            cp_hdr->checkpoint_num = htonl(aj->latest_checkpoint_num);
-            cp_hdr->checkpoint_size = htonl((uint32_t)n);
-            memcpy(pkt + sizeof(WorkerCheckpointDataPayload), data_buf, (size_t)n);
-
-            send_msg(ctx->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, pkt, (uint32_t)total_len);
-            free(pkt);
-
-            log_line(tag, "Job %d: Sent checkpoint #%d (%zd bytes) to scheduler",
-                     aj->job_id, aj->latest_checkpoint_num, n);
-        }
-
+    if (n <= 0) {
         free(data_buf);
+        return;
+    }
+    data_buf[n] = '\0';
+
+    int dummy_val = 0, parsed_cp = 0;
+    if (sscanf(data_buf, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
+        aj->latest_checkpoint_num = parsed_cp;
+    } else if (sscanf(data_buf, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
+        aj->latest_checkpoint_num = parsed_cp;
+    } else if (aj->latest_checkpoint_num > 0) {
+        aj->latest_checkpoint_num++;
+    } else {
+        aj->latest_checkpoint_num = 1;
+    }
+
+    size_t total_len = sizeof(WorkerCheckpointDataPayload) + (size_t)n;
+    char *pkt = malloc(total_len);
+    if (pkt) {
+        WorkerCheckpointDataPayload *cp_hdr = (WorkerCheckpointDataPayload *)pkt;
+        cp_hdr->worker_id = htonl(ctx->id);
+        cp_hdr->job_id = htonl(aj->job_id);
+        cp_hdr->checkpoint_num = htonl(aj->latest_checkpoint_num);
+        cp_hdr->checkpoint_size = htonl((uint32_t)n);
+        memcpy(pkt + sizeof(WorkerCheckpointDataPayload), data_buf, (size_t)n);
+
+        send_msg(ctx->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, pkt, (uint32_t)total_len);
+        free(pkt);
+
+        char tag[32];
+        snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
+        log_line(tag, "Job %d: Sent checkpoint #%d (%zd bytes) to scheduler",
+                 aj->job_id, aj->latest_checkpoint_num, n);
+    }
+
+    free(data_buf);
+}
+
+void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx) {
+    if (!jm || !ctx || ctx->sock_fd < 0) return;
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        if (jm->jobs[i].is_running) {
+            job_manager_check_checkpoint_for_job(&jm->jobs[i], ctx, false);
+        }
     }
 }
 
@@ -652,8 +655,8 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
                 }
                 /* Stream any logs produced during exit */
                 job_manager_stream_output_for_job(aj, ctx);
-                /* Check and transmit updated checkpoint to scheduler */
-                job_manager_check_checkpoints(jm, ctx);
+                /* Immediately force-check and transmit updated checkpoint to scheduler (Section 14) */
+                job_manager_check_checkpoint_for_job(aj, ctx, true);
                 usleep(50000); /* 50 ms */
             }
 
@@ -665,7 +668,7 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             }
 
             /* Final check and send for any last checkpoint written */
-            job_manager_check_checkpoints(jm, ctx);
+            job_manager_check_checkpoint_for_job(aj, ctx, true);
             job_manager_stream_output_for_job(aj, ctx);
 
             /* Clean up directory on this worker */
