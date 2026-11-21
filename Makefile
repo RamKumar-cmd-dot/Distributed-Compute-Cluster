@@ -12,7 +12,7 @@ WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
-TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter tests/stream_printer
+TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak tests/segfault tests/divide_by_zero tests/checkpoint_counter tests/stream_printer tests/sigterm_ignorer
 
 .PHONY: all tests clean test
 

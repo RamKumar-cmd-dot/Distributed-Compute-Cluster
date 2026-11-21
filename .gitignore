@@ -16,6 +16,7 @@
 /tests/divide_by_zero
 /tests/checkpoint_counter
 /tests/stream_printer
+/tests/sigterm_ignorer
 /tests/test_member_c_day1
 /tests/test_member_a_day2
 /tests/test_member_a_day3
@@ -27,6 +28,7 @@
 /tests/test_member_a_day10
 /tests/test_member_a_day11
 /tests/test_member_c_day10
+/tests/test_member_c_day11
 /tests/test_worker_sandbox
 /tests/test_worker_output_tail
 /tests/test_worker_heartbeat_telemetry
