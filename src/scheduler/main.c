@@ -45,8 +45,8 @@ int main(int argc, char *argv[]) {
 
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo_str);
 
-    /* Start UDP discovery responder */
-    if (start_discovery_responder(discovery_port, port, "127.0.0.1") == 0) {
+    /* Start UDP discovery responder (empty IP lets clients/workers use source IP from UDP reply) */
+    if (start_discovery_responder(discovery_port, port, "") == 0) {
         log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", discovery_port);
     } else {
         log_line("SCHEDULER", "Warning: Failed to start discovery responder on UDP port %d.", discovery_port);

@@ -20,7 +20,7 @@ typedef struct {
 
 #define OSN_SHA1_ROTL(bits, word) (((word) << (bits)) | ((word) >> (32 - (bits))))
 
-static inline void osn_sha1_transform(uint32_t state[5], const uint8_t buffer[64]) {
+static inline void osn_sha1_transform(uint32_t state[5], const uint8_t *buffer) {
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
     uint32_t w[80];
 
