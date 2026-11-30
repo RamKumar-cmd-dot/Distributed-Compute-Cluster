@@ -12,14 +12,15 @@
 #include <signal.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "protocol.h"
 #include "socket_helper.h"
 
 static uint64_t get_time_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000 + (uint64_t)tv.tv_usec / 1000;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
 static int recv_msg_timeout(int sock_fd, MsgHeader *hdr, void **payload, int timeout_sec) {
@@ -46,6 +47,8 @@ static void clean_job_dir(int job_id) {
     }
 }
 
+static int g_sched_sock = -1;
+
 static int setup_mock_worker(int port, int worker_id, pid_t *out_worker_pid, int *out_worker_fd) {
     int sched_sock = create_tcp_listener(port, 10);
     assert(sched_sock >= 0);
@@ -64,7 +67,7 @@ static int setup_mock_worker(int port, int worker_id, pid_t *out_worker_pid, int
 
     int worker_fd = accept(sched_sock, NULL, NULL);
     assert(worker_fd >= 0);
-    close(sched_sock); /* Done listening */
+    g_sched_sock = sched_sock;
     set_socket_timeout(worker_fd, 8);
 
     /* Worker registration */
@@ -85,6 +88,10 @@ static int setup_mock_worker(int port, int worker_id, pid_t *out_worker_pid, int
 
 static void teardown_mock_worker(pid_t worker_pid, int worker_fd) {
     if (worker_fd >= 0) close(worker_fd);
+    if (g_sched_sock >= 0) {
+        close(g_sched_sock);
+        g_sched_sock = -1;
+    }
     if (worker_pid > 0) {
         kill(worker_pid, SIGTERM);
         usleep(50000);

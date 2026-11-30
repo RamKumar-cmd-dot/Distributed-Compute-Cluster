@@ -120,7 +120,7 @@ def test_mock_protocol():
                         10, 2, 1001, user_buf, 2, 1024, 30, 1, 1, 0, 1,
                         128, 128, 350)
     part2 = struct.pack("=d", 2.5)
-    part3 = struct.pack("!i256siI", 0, diag_buf, 0, 0)
+    part3 = struct.pack("!i256siII", 0, diag_buf, 0, 0, 0)
     st_pay = part1 + part2 + part3
     st_hdr = struct.pack("!IHHI", PROTO_MAGIC, MSG_JOB_STATUS_RESP, STATUS_OK, len(st_pay))
     client_conn.sendall(st_hdr + st_pay)
@@ -142,7 +142,7 @@ def test_mock_protocol():
                           11, 3, 1001, user_buf, 1, 512, 10, 1, 1, 0, 1,
                           0, 256, 120)
     part2_2 = struct.pack("=d", 1.2)
-    part3_2 = struct.pack("!i256siI", 0, diag_buf, 0, 0)
+    part3_2 = struct.pack("!i256siII", 0, diag_buf, 0, 0, 0)
     st_pay2 = part1_2 + part2_2 + part3_2
     st_hdr2 = struct.pack("!IHHI", PROTO_MAGIC, MSG_JOB_STATUS_RESP, STATUS_OK, len(st_pay2))
     client_conn.sendall(st_hdr2 + st_pay2)

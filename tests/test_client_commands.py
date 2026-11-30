@@ -128,8 +128,8 @@ def run_test():
     # int job_id, int state, int assigned_worker_id, char user[32] ...
     user_field = b"lordz" + b"\x00" * (32 - len("lordz"))
     diag_field = b"\x00" * 256
-    st_pay = struct.pack("!iii32siiiiiiiIIQdi256siI",
-                         42, 1, 0, user_field, 2, 1024, 10, 1, 1, 1, 1, 0, 0, 0, 0.0, 0, diag_field, 0, 0)
+    st_pay = struct.pack("!iii32siiiiiiiIIQdi256siII",
+                         42, 1, 0, user_field, 2, 1024, 10, 1, 1, 1, 1, 0, 0, 0, 0.0, 0, diag_field, 0, 0, 0)
     st_hdr = struct.pack("!IHHI", PROTO_MAGIC, MSG_JOB_STATUS_RESP, STATUS_OK, len(st_pay))
     client_conn.sendall(st_hdr + st_pay)
 
