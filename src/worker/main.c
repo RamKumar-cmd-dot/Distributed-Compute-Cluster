@@ -102,6 +102,19 @@ int worker_connect_and_register(WorkerContext *ctx) {
     return 0;
 }
 
+static void kill_running_jobs_on_disconnect(JobManager *jm) {
+    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
+        if (jm->jobs[i].is_running) {
+            kill(-jm->jobs[i].pid, SIGKILL);
+            kill(jm->jobs[i].pid, SIGKILL);
+            waitpid(jm->jobs[i].pid, NULL, 0);
+            cleanup_job_directory(jm->jobs[i].job_id);
+            jm->jobs[i].is_running = false;
+        }
+    }
+    jm->count = 0;
+}
+
 static void run_worker_loop(WorkerContext *ctx) {
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
@@ -187,14 +200,7 @@ static void run_worker_loop(WorkerContext *ctx) {
                 ctx->registered = false;
 
                 /* Kill any running child jobs on connection drop as per spec */
-                for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-                    if (g_job_mgr.jobs[i].is_running) {
-                        kill(g_job_mgr.jobs[i].pid, SIGKILL);
-                        waitpid(g_job_mgr.jobs[i].pid, NULL, 0);
-                        g_job_mgr.jobs[i].is_running = false;
-                    }
-                }
-                g_job_mgr.count = 0;
+                kill_running_jobs_on_disconnect(&g_job_mgr);
                 break; /* Break out to reconnect */
             }
 
@@ -234,6 +240,7 @@ static void run_worker_loop(WorkerContext *ctx) {
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
                 ctx->registered = false;
+                kill_running_jobs_on_disconnect(&g_job_mgr);
                 break;
             }
             last_heartbeat = now;

@@ -469,7 +469,10 @@ static void handle_status_cmd(int sock_fd, const char *cmd_line) {
 
         int cp_num = (int)ntohl(resp->latest_checkpoint_num);
         uint32_t cp_sz = ntohl(resp->latest_checkpoint_size);
-        uint32_t cp_age = ntohl(resp->latest_checkpoint_age_sec);
+        uint32_t cp_age = 0;
+        if (resp_hdr.payload_len >= sizeof(JobStatusRespPayload)) {
+            cp_age = ntohl(resp->latest_checkpoint_age_sec);
+        }
         if (cp_num > 0) {
             printf("- Checkpoint: #%d (%u bytes, %us ago)\n", cp_num, cp_sz, cp_age);
         }
