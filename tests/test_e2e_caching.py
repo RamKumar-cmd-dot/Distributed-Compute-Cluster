@@ -9,13 +9,13 @@ import shutil
 def test_executable_caching_and_transfer():
     sched_port = 18895
     disc_port = 19999
-    test_cache_dir = f"/tmp/osn_day9_cache_{os.getpid()}"
+    test_cache_dir = f"/tmp/osn_client_cache_{os.getpid()}"
 
     if os.path.exists(test_cache_dir):
         shutil.rmtree(test_cache_dir, ignore_errors=True)
     os.makedirs(test_cache_dir, exist_ok=True)
 
-    print("=== RUNNING DAY 9 EXECUTABLE CACHING & TRANSFER INTEGRATION TESTS ===")
+    print("=== RUNNING EXECUTABLE CACHING & TRANSFER INTEGRATION TESTS ===")
 
     sched_proc = subprocess.Popen(
         ['./scheduler', str(sched_port), 'FIFO', '-discovery-port', str(disc_port)],
@@ -47,7 +47,7 @@ def test_executable_caching_and_transfer():
     time.sleep(0.5)
 
     # Prepare a modified hello binary to test content-based hashing
-    mod_bin_path = "tests/hello_day9_mod"
+    mod_bin_path = "tests/hello_cached_mod"
     with open("tests/hello", "rb") as src:
         bin_data = bytearray(src.read())
     # Append trailing dummy bytes (valid ELF ignores padding at end)
@@ -96,8 +96,8 @@ def test_executable_caching_and_transfer():
         client_proc.stdin.flush()
         time.sleep(0.3)
 
-        cached_mod_files = [f for f in os.listdir(test_cache_dir) if "hello_day9_mod" in f]
-        assert len(cached_mod_files) >= 1, f"Expected hello_day9_mod in cache, found: {os.listdir(test_cache_dir)}"
+        cached_mod_files = [f for f in os.listdir(test_cache_dir) if "hello_cached_mod" in f]
+        assert len(cached_mod_files) >= 1, f"Expected hello_cached_mod in cache, found: {os.listdir(test_cache_dir)}"
         print(f"  Worker stored modified binary in cache: {cached_mod_files[0]}")
 
         # --- TEST 4: Deleted cached file -> worker reports cache miss -> auto re-transfer ---
@@ -175,7 +175,7 @@ def test_executable_caching_and_transfer():
     assert "not sending" in sched_out, "'not sending' cache hit log missing"
 
     # Test 3: Modified binary transfer logged
-    assert "sent ./tests/hello_day9_mod (" in sched_out, "Modified binary transfer log missing"
+    assert "sent ./tests/hello_cached_mod (" in sched_out, "Modified binary transfer log missing"
 
     # Test 4: Cache miss reported and re-transferred
     assert "reported cache miss for Job 4" in sched_out, "Cache miss report log missing"
@@ -187,7 +187,7 @@ def test_executable_caching_and_transfer():
     assert "[Job 4] Status: COMPLETED" in client_out, "Job 4 did not complete"
     assert "[Job 5] Status: COMPLETED" in client_out, "Job 5 did not complete"
 
-    print("=== ALL DAY 9 EXECUTABLE CACHING & TRANSFER TESTS PASSED! ===")
+    print("=== ALL EXECUTABLE CACHING & TRANSFER TESTS PASSED! ===")
 
 if __name__ == "__main__":
     test_executable_caching_and_transfer()

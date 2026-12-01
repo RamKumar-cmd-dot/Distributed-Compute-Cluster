@@ -287,7 +287,7 @@ static void test_dead_transition_and_rescue(void) {
 
 int main(void) {
     printf("=========================================\n");
-    printf("  MEMBER A - FRI 13 NOV UNIT TEST SUITE  \n");
+    printf("  SCHEDULER HEARTBEAT & RESCUE SUITE     \n");
     printf("=========================================\n");
 
     test_suspected_transition_and_exclusion();
@@ -295,7 +295,7 @@ int main(void) {
     test_dead_transition_and_rescue();
 
     printf("=========================================\n");
-    printf("  ALL FRI 13 NOV TESTS PASSED!           \n");
+    printf("  ALL HEARTBEAT & RESCUE TESTS PASSED!   \n");
     printf("=========================================\n");
     return 0;
 }

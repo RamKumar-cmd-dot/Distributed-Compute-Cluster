@@ -3,11 +3,11 @@ import time
 import os
 import signal
 
-def run_e2e_day4_test():
+def run_e2e_job_lifecycle_test():
     sched_port = 18490
     disc_port = 19992
 
-    print("[E2E Day 4] Starting scheduler...")
+    print("[E2E Lifecycle] Starting scheduler...")
     sched_proc = subprocess.Popen(
         ['./scheduler', str(sched_port), 'FIFO', '-discovery-port', str(disc_port)],
         stdout=subprocess.PIPE,
@@ -17,7 +17,7 @@ def run_e2e_day4_test():
 
     time.sleep(0.5)
 
-    print("[E2E Day 4] Starting worker...")
+    print("[E2E Lifecycle] Starting worker...")
     worker_proc = subprocess.Popen(
         ['./worker', '-cores', '4', '-ram', '2048', '-gpu', '1', '-discovery-port', str(disc_port)],
         stdout=subprocess.PIPE,
@@ -27,7 +27,7 @@ def run_e2e_day4_test():
 
     time.sleep(0.5)
 
-    print("[E2E Day 4] Starting client...")
+    print("[E2E Lifecycle] Starting client...")
     client_proc = subprocess.Popen(
         ['./client', '-discovery-port', str(disc_port), '-user', 'lordz'],
         stdin=subprocess.PIPE,
@@ -38,22 +38,22 @@ def run_e2e_day4_test():
 
     time.sleep(0.5)
 
-    print("[E2E Day 4] 1. Submitting successful job (tests/hello)...")
+    print("[E2E Lifecycle] 1. Submitting successful job (tests/hello)...")
     client_proc.stdin.write("submit ./tests/hello -cores 1 -ram 128 -time 10 -prio 2\n")
     client_proc.stdin.flush()
     time.sleep(1.0)
 
-    print("[E2E Day 4] 2. Submitting failing job (tests/divide_by_zero)...")
+    print("[E2E Lifecycle] 2. Submitting failing job (tests/divide_by_zero)...")
     client_proc.stdin.write("submit ./tests/divide_by_zero -cores 1 -ram 128 -time 10 -prio 2\n")
     client_proc.stdin.flush()
     time.sleep(1.0)
 
-    print("[E2E Day 4] 3. Submitting timeout job (tests/sleeper with -time 1)...")
+    print("[E2E Lifecycle] 3. Submitting timeout job (tests/sleeper with -time 1)...")
     client_proc.stdin.write("submit ./tests/sleeper 5 -cores 1 -ram 128 -time 1 -prio 2\n")
     client_proc.stdin.flush()
     time.sleep(2.0)
 
-    print("[E2E Day 4] Checking statuses of jobs 1, 2, and 3...")
+    print("[E2E Lifecycle] Checking statuses of jobs 1, 2, and 3...")
     client_proc.stdin.write("status 1\n")
     client_proc.stdin.flush()
     time.sleep(0.3)
@@ -104,7 +104,7 @@ def run_e2e_day4_test():
     assert "[SCHEDULER] Job 2 RUNNING -> FAILED" in sched_out
     assert "[SCHEDULER] Job 3 RUNNING -> FAILED" in sched_out
 
-    print("[E2E Day 4] All 3 cluster binaries integration test PASSED successfully!")
+    print("[E2E Lifecycle] All 3 cluster binaries integration test PASSED successfully!")
 
 if __name__ == '__main__':
-    run_e2e_day4_test()
+    run_e2e_job_lifecycle_test()

@@ -9,7 +9,7 @@ def test_dependencies_and_groups():
     sched_port = 18890
     disc_port = 19998
 
-    print("=== RUNNING DAY 8 DEPENDENCY, GROUP & CASCADE CANCEL TEST SUITE ===")
+    print("=== RUNNING DEPENDENCY, GROUP & CASCADE CANCEL TEST SUITE ===")
     sched_proc = subprocess.Popen(
         ['./scheduler', str(sched_port), 'FIFO', '-discovery-port', str(disc_port)],
         stdout=subprocess.PIPE,

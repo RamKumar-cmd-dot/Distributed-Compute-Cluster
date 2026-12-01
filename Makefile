@@ -19,30 +19,30 @@ TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak t
 all: $(ALL_TARGETS) tests
 
 test: client scheduler worker tests $(COMMON_OBJS)
-	$(CC) $(CFLAGS) tests/test_member_c_day1.c src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_c_day1 $(LDFLAGS)
-	./tests/test_member_c_day1
-	$(CC) $(CFLAGS) tests/test_member_a_day2.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day2 $(LDFLAGS)
-	./tests/test_member_a_day2
-	$(CC) $(CFLAGS) tests/test_member_a_day3.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day3 $(LDFLAGS)
-	./tests/test_member_a_day3
-	$(CC) $(CFLAGS) tests/test_member_a_day4.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day4 $(LDFLAGS)
-	./tests/test_member_a_day4
-	$(CC) $(CFLAGS) tests/test_member_a_day5.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day5 $(LDFLAGS)
-	./tests/test_member_a_day5
-	$(CC) $(CFLAGS) tests/test_member_a_day6.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day6 $(LDFLAGS)
-	./tests/test_member_a_day6
-	$(CC) $(CFLAGS) tests/test_member_a_day8.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day8 $(LDFLAGS)
-	./tests/test_member_a_day8
-	$(CC) $(CFLAGS) tests/test_member_a_day9.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day9 $(LDFLAGS)
-	./tests/test_member_a_day9
-	$(CC) $(CFLAGS) tests/test_member_a_day10.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day10 $(LDFLAGS)
-	./tests/test_member_a_day10
-	$(CC) $(CFLAGS) tests/test_member_a_day11.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_a_day11 $(LDFLAGS)
-	./tests/test_member_a_day11
-	$(CC) $(CFLAGS) tests/test_member_c_day10.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_c_day10 $(LDFLAGS)
-	./tests/test_member_c_day10
-	$(CC) $(CFLAGS) tests/test_member_c_day11.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_member_c_day11 $(LDFLAGS)
-	./tests/test_member_c_day11
+	$(CC) $(CFLAGS) tests/test_common_discovery_and_login.c src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_common_discovery_and_login $(LDFLAGS)
+	./tests/test_common_discovery_and_login
+	$(CC) $(CFLAGS) tests/test_scheduler_registration.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_registration $(LDFLAGS)
+	./tests/test_scheduler_registration
+	$(CC) $(CFLAGS) tests/test_scheduler_queues.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_queues $(LDFLAGS)
+	./tests/test_scheduler_queues
+	$(CC) $(CFLAGS) tests/test_scheduler_tiebreak_and_logs.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_tiebreak_and_logs $(LDFLAGS)
+	./tests/test_scheduler_tiebreak_and_logs
+	$(CC) $(CFLAGS) tests/test_scheduler_heartbeats.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_heartbeats $(LDFLAGS)
+	./tests/test_scheduler_heartbeats
+	$(CC) $(CFLAGS) tests/test_scheduler_fault_tolerance.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_fault_tolerance $(LDFLAGS)
+	./tests/test_scheduler_fault_tolerance
+	$(CC) $(CFLAGS) tests/test_scheduler_fair_share.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_fair_share $(LDFLAGS)
+	./tests/test_scheduler_fair_share
+	$(CC) $(CFLAGS) tests/test_scheduler_cache_aware.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_cache_aware $(LDFLAGS)
+	./tests/test_scheduler_cache_aware
+	$(CC) $(CFLAGS) tests/test_scheduler_checkpoints.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_checkpoints $(LDFLAGS)
+	./tests/test_scheduler_checkpoints
+	$(CC) $(CFLAGS) tests/test_scheduler_migration.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_migration $(LDFLAGS)
+	./tests/test_scheduler_migration
+	$(CC) $(CFLAGS) tests/test_scheduler_preemption.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_preemption $(LDFLAGS)
+	./tests/test_scheduler_preemption
+	$(CC) $(CFLAGS) tests/test_scheduler_cron.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_cron $(LDFLAGS)
+	./tests/test_scheduler_cron
 	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
 	./tests/test_worker_sandbox
 	$(CC) $(CFLAGS) tests/test_worker_output_tail.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_output_tail $(LDFLAGS)
@@ -64,17 +64,17 @@ test: client scheduler worker tests $(COMMON_OBJS)
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
 	python3 tests/test_client_commands.py
-	python3 tests/test_end_to_end_day3.py
-	python3 tests/test_end_to_end_day4.py
-	python3 tests/test_client_day4.py
-	python3 tests/test_client_day5.py
-	python3 tests/test_client_day6.py
-	python3 tests/test_client_day7.py
-	python3 tests/test_end_to_end_day7.py
-	python3 tests/test_client_day8.py
-	python3 tests/test_client_day9.py
-	python3 tests/test_client_day10.py
-	python3 tests/test_client_day11.py
+	python3 tests/test_client_logs_and_reconnect.py
+	python3 tests/test_client_log_streaming.py
+	python3 tests/test_client_telemetry_and_cancel.py
+	python3 tests/test_client_output_formats.py
+	python3 tests/test_e2e_basic_submission.py
+	python3 tests/test_e2e_job_lifecycle.py
+	python3 tests/test_e2e_cancel_and_drain.py
+	python3 tests/test_e2e_dependencies.py
+	python3 tests/test_e2e_caching.py
+	python3 tests/test_e2e_preemption.py
+	python3 tests/test_e2e_cron.py
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -100,4 +100,4 @@ tests/%: tests/%.c
 tests: $(TEST_TARGETS)
 
 clean:
-	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_member_c_day1 tests/test_member_a_day2 tests/test_member_a_day3 tests/test_member_a_day4 tests/test_member_a_day5 tests/test_member_a_day6 tests/test_member_a_day8 tests/test_member_a_day9 tests/test_member_a_day10 tests/test_member_a_day11 tests/test_member_c_day10 tests/test_member_c_day11 tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain tests/test_worker_cache tests/test_worker_lru_cache tests/test_worker_checkpoints tests/test_worker_migration_timing
+	rm -f $(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(ALL_TARGETS) $(TEST_TARGETS) *.exe src/scheduler/*.o src/worker/*.o src/client/*.o tests/test_common_discovery_and_login tests/test_scheduler_registration tests/test_scheduler_queues tests/test_scheduler_tiebreak_and_logs tests/test_scheduler_heartbeats tests/test_scheduler_fault_tolerance tests/test_scheduler_fair_share tests/test_scheduler_cache_aware tests/test_scheduler_checkpoints tests/test_scheduler_migration tests/test_scheduler_preemption tests/test_scheduler_cron tests/test_worker_sandbox tests/test_worker_output_tail tests/test_worker_heartbeat_telemetry tests/test_worker_crash_and_cancel tests/test_worker_drain tests/test_worker_cache tests/test_worker_lru_cache tests/test_worker_checkpoints tests/test_worker_migration_timing

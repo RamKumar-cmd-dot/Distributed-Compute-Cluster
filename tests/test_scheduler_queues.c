@@ -252,7 +252,7 @@ static void test_priority_scheduling_and_aging(void) {
 
 int main(void) {
     printf("=========================================\n");
-    printf("  MEMBER A - WED 11 NOV UNIT TEST SUITE  \n");
+    printf("  SCHEDULER QUEUES & AGING TEST SUITE    \n");
     printf("=========================================\n");
 
     test_bounded_queue();
@@ -260,7 +260,7 @@ int main(void) {
     test_priority_scheduling_and_aging();
 
     printf("=========================================\n");
-    printf("  ALL WED 11 NOV TESTS PASSED!           \n");
+    printf("  ALL SCHEDULER QUEUE TESTS PASSED!      \n");
     printf("=========================================\n");
     return 0;
 }

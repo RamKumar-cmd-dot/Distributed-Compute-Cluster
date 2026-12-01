@@ -163,13 +163,13 @@ static void test_scheduler_worker_registration_and_login(void) {
 
 int main(void) {
     printf("=========================================\n");
-    printf("  MEMBER A - TUE 10 NOV UNIT TEST SUITE  \n");
+    printf("  SCHEDULER REGISTRATION & LOGIN SUITE   \n");
     printf("=========================================\n");
 
     test_scheduler_worker_registration_and_login();
 
     printf("=========================================\n");
-    printf("  ALL MEMBER A TESTS PASSED!             \n");
+    printf("  ALL REGISTRATION TESTS PASSED!         \n");
     printf("=========================================\n");
     return 0;
 }

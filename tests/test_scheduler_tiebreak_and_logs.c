@@ -371,7 +371,7 @@ static void test_output_buffering_and_logs(void) {
 
 int main(void) {
     printf("=========================================\n");
-    printf("  MEMBER A - THU 12 NOV UNIT TEST SUITE  \n");
+    printf("  SCHEDULER TIEBREAKER & LOGS TEST SUITE \n");
     printf("=========================================\n");
 
     test_decision_tiebreaking();
@@ -379,7 +379,7 @@ int main(void) {
     test_output_buffering_and_logs();
 
     printf("=========================================\n");
-    printf("  ALL THU 12 NOV TESTS PASSED!           \n");
+    printf("  ALL TIEBREAKER & LOGS TESTS PASSED!    \n");
     printf("=========================================\n");
     return 0;
 }

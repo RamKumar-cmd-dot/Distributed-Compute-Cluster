@@ -75,7 +75,7 @@ def test_mock_protocol():
     tcp_sock.listen(5)
     tcp_sock.settimeout(5.0)
 
-    print("[TEST 14 NOV] 1. Launching client for protocol tests...")
+    print("[TEST TELEMETRY/CANCEL] 1. Launching client for protocol tests...")
     client_proc = subprocess.Popen(
         ['./client', '-discovery-port', str(udp_port), '-user', 'test_user14'],
         stdin=subprocess.PIPE,
@@ -97,7 +97,7 @@ def test_mock_protocol():
     time.sleep(0.2)
 
     # 1. Test: status command with RUNNING job and live telemetry
-    print("[TEST 14 NOV] 2. Testing status command with live resource telemetry...")
+    print("[TEST TELEMETRY/CANCEL] 2. Testing status command with live resource telemetry...")
     client_proc.stdin.write("status 10\n")
     client_proc.stdin.flush()
 
@@ -128,7 +128,7 @@ def test_mock_protocol():
     time.sleep(0.2)
 
     # 2. Test: status command with COMPLETED job and peak RAM
-    print("[TEST 14 NOV] 3. Testing status command with peak RAM...")
+    print("[TEST TELEMETRY/CANCEL] 3. Testing status command with peak RAM...")
     client_proc.stdin.write("status 11\n")
     client_proc.stdin.flush()
 
@@ -150,7 +150,7 @@ def test_mock_protocol():
     time.sleep(0.2)
 
     # 3. Test: logs -f stream completion footer
-    print("[TEST 14 NOV] 4. Testing logs -f stream completion footer...")
+    print("[TEST TELEMETRY/CANCEL] 4. Testing logs -f stream completion footer...")
     client_proc.stdin.write("logs 10 -f\n")
     client_proc.stdin.flush()
 
@@ -175,7 +175,7 @@ def test_mock_protocol():
     time.sleep(0.2)
 
     # 4. Test: cancel command usage & error validation
-    print("[TEST 14 NOV] 5. Testing cancel command validation...")
+    print("[TEST TELEMETRY/CANCEL] 5. Testing cancel command validation...")
     client_proc.stdin.write("cancel\n")
     client_proc.stdin.flush()
     time.sleep(0.1)
@@ -185,7 +185,7 @@ def test_mock_protocol():
     time.sleep(0.1)
 
     # 5. Test: cancel command success
-    print("[TEST 14 NOV] 6. Testing cancel command success and event push...")
+    print("[TEST TELEMETRY/CANCEL] 6. Testing cancel command success and event push...")
     client_proc.stdin.write("cancel 10\n")
     client_proc.stdin.flush()
 
@@ -211,7 +211,7 @@ def test_mock_protocol():
     time.sleep(0.2)
 
     # 6. Test: cancel command job not found
-    print("[TEST 14 NOV] 7. Testing cancel command job not found...")
+    print("[TEST TELEMETRY/CANCEL] 7. Testing cancel command job not found...")
     client_proc.stdin.write("cancel 999\n")
     client_proc.stdin.flush()
 
@@ -262,7 +262,7 @@ def test_end_to_end_cluster():
     sched_port = 18696
     disc_port = 19996
 
-    print("\n[TEST 14 NOV] 8. Running Live End-to-End Cluster Test (Cancel & Telemetry)...")
+    print("\n[TEST TELEMETRY/CANCEL] 8. Running Live End-to-End Cluster Test (Cancel & Telemetry)...")
     sched_proc = subprocess.Popen(
         ['./scheduler', str(sched_port), 'FIFO', '-discovery-port', str(disc_port)],
         stdout=subprocess.PIPE,
@@ -346,7 +346,7 @@ def test_end_to_end_cluster():
     assert "Job ID assigned: 2" in out
     assert "[Job 2] Status: COMPLETED" in out
 
-    print("[TEST 14 NOV] All tests for 14 Nov (logs -f completion, status telemetry, cancel command) PASSED successfully!")
+    print("[TEST TELEMETRY/CANCEL] All tests (logs -f completion, status telemetry, cancel command) PASSED successfully!")
 
 if __name__ == '__main__':
     test_mock_protocol()

@@ -68,7 +68,7 @@ def test_logs_and_same_name_and_reconnect():
     tcp_sock.listen(5)
     tcp_sock.settimeout(5.0)
 
-    print("[TEST 12 NOV] Testing Same-Name Clients (kg & kg)...")
+    print("[TEST LOGS/RECONNECT] Testing Same-Name Clients (kg & kg)...")
 
     # Start Client 1 with user 'kg'
     c1_proc = subprocess.Popen(
@@ -115,7 +115,7 @@ def test_logs_and_same_name_and_reconnect():
 
     time.sleep(0.3)
 
-    print("[TEST 12 NOV] Testing broadcast events to both same-name clients...")
+    print("[TEST LOGS/RECONNECT] Testing broadcast events to both same-name clients...")
     evt_text = b"[Event] Job 42 COMPLETED successfully.\x00"
     evt_pay = struct.pack("!I256s", 42, evt_text + b"\x00" * (256 - len(evt_text)))
     evt_hdr = struct.pack("!IHHI", PROTO_MAGIC, MSG_EVENT_PUSH, STATUS_OK, len(evt_pay))
@@ -126,7 +126,7 @@ def test_logs_and_same_name_and_reconnect():
 
     time.sleep(0.3)
 
-    print("[TEST 12 NOV] Testing logs command on Client 1 (job exists)...")
+    print("[TEST LOGS/RECONNECT] Testing logs command on Client 1 (job exists)...")
     c1_proc.stdin.write("logs 42\n")
     c1_proc.stdin.flush()
 
@@ -151,7 +151,7 @@ def test_logs_and_same_name_and_reconnect():
 
     time.sleep(0.3)
 
-    print("[TEST 12 NOV] Testing logs command on Client 1 (job not found)...")
+    print("[TEST LOGS/RECONNECT] Testing logs command on Client 1 (job not found)...")
     c1_proc.stdin.write("logs 999\n")
     c1_proc.stdin.flush()
 
@@ -168,7 +168,7 @@ def test_logs_and_same_name_and_reconnect():
 
     time.sleep(0.3)
 
-    print("[TEST 12 NOV] Testing Auto-Reconnection of Client 1...")
+    print("[TEST LOGS/RECONNECT] Testing Auto-Reconnection of Client 1...")
     # Drop TCP connection of Client 1
     c1_conn.close()
 
@@ -184,7 +184,7 @@ def test_logs_and_same_name_and_reconnect():
     c1_reconn.sendall(resp_hdr + resp_pay1)
     time.sleep(0.3)
 
-    print("[TEST 12 NOV] Closing clients...")
+    print("[TEST LOGS/RECONNECT] Closing clients...")
     c1_proc.stdin.write("quit\n")
     c1_proc.stdin.flush()
     c2_proc.stdin.write("quit\n")
@@ -220,7 +220,7 @@ def test_logs_and_same_name_and_reconnect():
     tcp_sock.close()
     udp_sock.close()
 
-    print("[TEST 12 NOV] All tests for 12 Nov (logs, same-name clients, auto-reconnect) PASSED successfully!")
+    print("[TEST LOGS/RECONNECT] All tests (logs, same-name clients, auto-reconnect) PASSED successfully!")
 
 if __name__ == '__main__':
     test_logs_and_same_name_and_reconnect()

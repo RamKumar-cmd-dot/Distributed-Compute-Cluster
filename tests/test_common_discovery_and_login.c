@@ -173,7 +173,7 @@ static void test_mock_scheduler_interaction(void) {
 
 int main(void) {
     printf("=========================================\n");
-    printf("  MEMBER C - TUE 10 NOV UNIT TEST SUITE  \n");
+    printf("  DISCOVERY & LOGIN UNIT TEST SUITE      \n");
     printf("=========================================\n");
 
     test_username_validation();

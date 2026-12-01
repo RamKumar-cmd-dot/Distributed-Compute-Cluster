@@ -67,7 +67,7 @@ def test_logs_streaming_and_buffering():
     tcp_sock.listen(5)
     tcp_sock.settimeout(5.0)
 
-    print("[TEST 13 NOV] 1. Testing live streaming follow mode (logs <id> -f)...")
+    print("[TEST STREAMING] 1. Testing live streaming follow mode (logs <id> -f)...")
 
     # Start Client 1
     c1_proc = subprocess.Popen(
@@ -154,7 +154,7 @@ def test_logs_streaming_and_buffering():
     c2_conn.sendall(eof_hdr)
     time.sleep(0.3)
 
-    print("[TEST 13 NOV] 2. Verifying client prompt returns after streaming EOF...")
+    print("[TEST STREAMING] 2. Verifying client prompt returns after streaming EOF...")
     c1_proc.stdin.write("exit\n")
     c1_proc.stdin.flush()
     c2_proc.stdin.write("exit\n")
@@ -181,7 +181,7 @@ def test_logs_streaming_and_buffering():
     tcp_sock.close()
     udp_sock.close()
 
-    print("[TEST 13 NOV] Live logs -f streaming test PASSED successfully!")
+    print("[TEST STREAMING] Live logs -f streaming test PASSED successfully!")
 
 if __name__ == '__main__':
     test_logs_streaming_and_buffering()
