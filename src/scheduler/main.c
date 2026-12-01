@@ -9,12 +9,14 @@
 
 static volatile sig_atomic_t g_running = 1;
 
+/* signal handler triggers clean exit out of the main sleep loop */
 static void sigint_handler(int sig) {
     (void)sig;
     g_running = 0;
 }
 
 int main(int argc, char *argv[]) {
+    /* validate required <port> and <FIFO|PRIORITY> CLI arguments */
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", argv[0]);
         return 1;
@@ -30,6 +32,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* allow optional -discovery-port override so tests can run isolated clusters */
     int discovery_port = DEFAULT_DISCOVERY_PORT;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
@@ -37,6 +40,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* trap SIGINT and SIGTERM so Ctrl+C cleanly tears down threads and sockets */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sigint_handler;
@@ -45,13 +49,14 @@ int main(int argc, char *argv[]) {
 
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo_str);
 
-    /* Start UDP discovery responder (empty IP lets clients/workers use source IP from UDP reply) */
+    /* sec 1b: start background UDP discovery responder (empty IP tells peers to use packet source IP) */
     if (start_discovery_responder(discovery_port, port, "") == 0) {
         log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", discovery_port);
     } else {
         log_line("SCHEDULER", "Warning: Failed to start discovery responder on UDP port %d.", discovery_port);
     }
 
+    /* initialize scheduler queues, locks, and TCP accept/watchdog/schedule threads */
     SchedulerContext ctx;
     if (scheduler_init(&ctx, port, algo, discovery_port) < 0) {
         stop_discovery_responder();
@@ -66,10 +71,12 @@ int main(int argc, char *argv[]) {
 
     log_line("SCHEDULER", "Listening for incoming connections...");
 
+    /* idle in main thread while worker/client/scheduler background threads do the work */
     while (g_running) {
         sleep(1);
     }
 
+    /* tear down worker/client sessions, queues, locks, and UDP responder cleanly */
     log_line("SCHEDULER", "Shutting down gracefully...");
     scheduler_stop(&ctx);
     scheduler_destroy(&ctx);

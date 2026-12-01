@@ -1,14 +1,23 @@
 CC ?= gcc
-CFLAGS ?= -Wall -Wextra -pthread -Iinclude -Isrc/scheduler -Isrc/worker -O2 -g
+CFLAGS ?= -Wall -Wextra -pthread -Iinclude -Isrc/scheduler -Isrc/worker -Isrc/client -O2 -g
 LDFLAGS ?= -pthread
 
-COMMON_SRCS = src/common/socket_helper.c src/common/log.c src/common/discovery.c
+COMMON_SRCS = src/common/socket_helper.c src/common/log.c src/common/discovery.c src/common/sha1.c
 COMMON_OBJS = $(COMMON_SRCS:.c=.o)
 
-SCHEDULER_SRCS = src/scheduler/main.c src/scheduler/scheduler.c
+CLIENT_SRCS = src/client/main.c src/client/submit.c src/client/commands.c src/client/events.c
+CLIENT_OBJS = $(CLIENT_SRCS:.c=.o)
+
+SCHED_CORE_SRCS = src/scheduler/lifecycle.c src/scheduler/workers.c src/scheduler/clients.c \
+                  src/scheduler/logs.c src/scheduler/cache_index.c src/scheduler/checkpoints.c \
+                  src/scheduler/dependencies.c src/scheduler/preemption.c src/scheduler/cron.c \
+                  src/scheduler/queue.c src/scheduler/job_control.c src/scheduler/schedule.c \
+                  src/scheduler/worker_session.c src/scheduler/client_session.c src/scheduler/server.c
+SCHED_CORE_OBJS = $(SCHED_CORE_SRCS:.c=.o)
+SCHEDULER_SRCS = src/scheduler/main.c $(SCHED_CORE_SRCS)
 SCHEDULER_OBJS = $(SCHEDULER_SRCS:.c=.o)
 
-WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/telemetry.c src/worker/cache.c
+WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/job_output.c src/worker/checkpoint.c src/worker/telemetry.c src/worker/cache.c
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
@@ -19,47 +28,47 @@ TEST_TARGETS = tests/hello tests/infinite_loop tests/sleeper tests/memory_leak t
 all: $(ALL_TARGETS) tests
 
 test: client scheduler worker tests $(COMMON_OBJS)
-	$(CC) $(CFLAGS) tests/test_common_discovery_and_login.c src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_common_discovery_and_login $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_common_discovery_and_login.c $(COMMON_OBJS) -o tests/test_common_discovery_and_login $(LDFLAGS)
 	./tests/test_common_discovery_and_login
-	$(CC) $(CFLAGS) tests/test_scheduler_registration.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_registration $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_registration.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_registration $(LDFLAGS)
 	./tests/test_scheduler_registration
-	$(CC) $(CFLAGS) tests/test_scheduler_queues.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_queues $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_queues.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_queues $(LDFLAGS)
 	./tests/test_scheduler_queues
-	$(CC) $(CFLAGS) tests/test_scheduler_tiebreak_and_logs.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_tiebreak_and_logs $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_tiebreak_and_logs.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_tiebreak_and_logs $(LDFLAGS)
 	./tests/test_scheduler_tiebreak_and_logs
-	$(CC) $(CFLAGS) tests/test_scheduler_heartbeats.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_heartbeats $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_heartbeats.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_heartbeats $(LDFLAGS)
 	./tests/test_scheduler_heartbeats
-	$(CC) $(CFLAGS) tests/test_scheduler_fault_tolerance.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_fault_tolerance $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_fault_tolerance.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_fault_tolerance $(LDFLAGS)
 	./tests/test_scheduler_fault_tolerance
-	$(CC) $(CFLAGS) tests/test_scheduler_fair_share.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_fair_share $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_fair_share.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_fair_share $(LDFLAGS)
 	./tests/test_scheduler_fair_share
-	$(CC) $(CFLAGS) tests/test_scheduler_cache_aware.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_cache_aware $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_cache_aware.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_cache_aware $(LDFLAGS)
 	./tests/test_scheduler_cache_aware
-	$(CC) $(CFLAGS) tests/test_scheduler_checkpoints.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_checkpoints $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_checkpoints.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_checkpoints $(LDFLAGS)
 	./tests/test_scheduler_checkpoints
-	$(CC) $(CFLAGS) tests/test_scheduler_migration.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_migration $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_migration.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_migration $(LDFLAGS)
 	./tests/test_scheduler_migration
-	$(CC) $(CFLAGS) tests/test_scheduler_preemption.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_preemption $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_preemption.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_preemption $(LDFLAGS)
 	./tests/test_scheduler_preemption
-	$(CC) $(CFLAGS) tests/test_scheduler_cron.c src/scheduler/scheduler.o src/common/socket_helper.o src/common/log.o src/common/discovery.o -o tests/test_scheduler_cron $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_scheduler_cron.c $(SCHED_CORE_OBJS) $(COMMON_OBJS) -o tests/test_scheduler_cron $(LDFLAGS)
 	./tests/test_scheduler_cron
-	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_sandbox $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_sandbox.c src/worker/sandbox.o $(COMMON_OBJS) -o tests/test_worker_sandbox $(LDFLAGS)
 	./tests/test_worker_sandbox
-	$(CC) $(CFLAGS) tests/test_worker_output_tail.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_output_tail $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_output_tail.c $(COMMON_OBJS) -o tests/test_worker_output_tail $(LDFLAGS)
 	./tests/test_worker_output_tail
-	$(CC) $(CFLAGS) tests/test_worker_heartbeat_telemetry.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_heartbeat_telemetry $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_heartbeat_telemetry.c $(COMMON_OBJS) -o tests/test_worker_heartbeat_telemetry $(LDFLAGS)
 	./tests/test_worker_heartbeat_telemetry
-	$(CC) $(CFLAGS) tests/test_worker_crash_and_cancel.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_crash_and_cancel $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_crash_and_cancel.c $(COMMON_OBJS) -o tests/test_worker_crash_and_cancel $(LDFLAGS)
 	./tests/test_worker_crash_and_cancel
-	$(CC) $(CFLAGS) tests/test_worker_drain.c src/common/socket_helper.o src/common/log.o -o tests/test_worker_drain $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_drain.c $(COMMON_OBJS) -o tests/test_worker_drain $(LDFLAGS)
 	./tests/test_worker_drain
-	$(CC) $(CFLAGS) tests/test_worker_cache.c src/worker/cache.o src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_cache $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_cache.c src/worker/cache.o src/worker/sandbox.o $(COMMON_OBJS) -o tests/test_worker_cache $(LDFLAGS)
 	./tests/test_worker_cache
-	$(CC) $(CFLAGS) tests/test_worker_lru_cache.c src/worker/cache.o src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_lru_cache $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_lru_cache.c src/worker/cache.o src/worker/sandbox.o $(COMMON_OBJS) -o tests/test_worker_lru_cache $(LDFLAGS)
 	./tests/test_worker_lru_cache
-	$(CC) $(CFLAGS) tests/test_worker_checkpoints.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_checkpoints $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_checkpoints.c src/worker/sandbox.o $(COMMON_OBJS) -o tests/test_worker_checkpoints $(LDFLAGS)
 	./tests/test_worker_checkpoints
-	$(CC) $(CFLAGS) tests/test_worker_migration_timing.c src/worker/sandbox.o src/common/socket_helper.o src/common/log.o -o tests/test_worker_migration_timing $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_worker_migration_timing.c src/worker/sandbox.o $(COMMON_OBJS) -o tests/test_worker_migration_timing $(LDFLAGS)
 	./tests/test_worker_migration_timing
 	python3 tests/test_client_interactive.py
 	python3 tests/test_client_prompt_login.py
@@ -85,13 +94,16 @@ src/worker/%.o: src/worker/%.c
 src/scheduler/%.o: src/scheduler/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+src/client/%.o: src/client/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 scheduler: $(SCHEDULER_OBJS) $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 worker: $(WORKER_OBJS) $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-client: src/client/main.c $(COMMON_OBJS)
+client: $(CLIENT_OBJS) $(COMMON_OBJS)
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 tests/%: tests/%.c
