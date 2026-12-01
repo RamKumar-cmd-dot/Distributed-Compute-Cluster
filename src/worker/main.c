@@ -16,20 +16,24 @@
 static WorkerContext g_ctx;
 static JobManager g_job_mgr;
 
+/* signal handler for Ctrl+C / SIGTERM: enter DRAINING so in-flight jobs finish cleanly */
 static void sigint_handler(int sig) {
     (void)sig;
     g_ctx.draining = true;
+    /* if not registered yet, skip draining and exit main loop right away */
     if (!g_ctx.registered) {
         g_ctx.running = false;
     }
 }
 
+/* print worker CLI flags */
 static void print_usage(const char *prog_name) {
     fprintf(stderr, "Usage: %s [<scheduler_ip> <scheduler_port>] -cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n", prog_name);
 }
 
+/* discover scheduler (or use CLI fallback), open TCP socket, register capacity, and send cache list */
 int worker_connect_and_register(WorkerContext *ctx) {
-    /* Step 1: Discover scheduler or fallback */
+    /* sec 2c: try UDP broadcast discovery first; only fall back to static IP:port after retries fail */
     log_line("WORKER", "Looking for scheduler via UDP discovery (port %d)...", ctx->discovery_port);
     if (discover_scheduler(ctx->discovery_port, ctx->sched_ip, sizeof(ctx->sched_ip), &ctx->sched_port) == 0) {
         log_line("WORKER", "Scheduler found at %s:%d.", ctx->sched_ip, ctx->sched_port);
@@ -45,7 +49,7 @@ int worker_connect_and_register(WorkerContext *ctx) {
         }
     }
 
-    /* Step 2: Connect over TCP */
+    /* establish TCP control connection to scheduler */
     log_line("WORKER", "Connecting to scheduler at %s:%d...", ctx->sched_ip, ctx->sched_port);
     ctx->sock_fd = connect_tcp(ctx->sched_ip, ctx->sched_port);
     if (ctx->sock_fd < 0) {
@@ -54,7 +58,7 @@ int worker_connect_and_register(WorkerContext *ctx) {
         return -1;
     }
 
-    /* Step 3: Send registration request */
+    /* send clamped worker resources in registration handshake */
     WorkerRegisterReqPayload reg_req;
     memset(&reg_req, 0, sizeof(reg_req));
     reg_req.cores = htonl(ctx->cores);
@@ -68,7 +72,7 @@ int worker_connect_and_register(WorkerContext *ctx) {
         return -1;
     }
 
-    /* Step 4: Await registration response */
+    /* block for scheduler registration ack containing assigned worker ID */
     MsgHeader resp_hdr;
     void *payload = NULL;
     int res = recv_msg(ctx->sock_fd, &resp_hdr, &payload);
@@ -80,10 +84,11 @@ int worker_connect_and_register(WorkerContext *ctx) {
         return -1;
     }
 
+    /* decode assigned worker ID (network byte order with host-order guard) */
     WorkerRegisterRespPayload *reg_resp = (WorkerRegisterRespPayload *)payload;
     int worker_id = (int)ntohl(reg_resp->worker_id);
     if (worker_id <= 0 || worker_id > 1000000) {
-        worker_id = reg_resp->worker_id; /* Fallback for host byte order */
+        worker_id = reg_resp->worker_id;
     }
     free(payload);
 
@@ -96,12 +101,13 @@ int worker_connect_and_register(WorkerContext *ctx) {
              ctx->id, ctx->cores, ctx->ram_mb, ctx->gpu);
     log_line(tag, "Heartbeat active. Waiting for jobs...");
 
-    /* Rescan cache folder on startup/reconnect and report cached hashes to scheduler (Section 13) */
+    /* sec 13: scan local cache folder on connect/reconnect so scheduler skips re-uploading cached binaries */
     worker_cache_send_report(ctx->sock_fd, ctx->id);
 
     return 0;
 }
 
+/* wipe any local sandboxed jobs immediately if scheduler TCP connection dies */
 static void kill_running_jobs_on_disconnect(JobManager *jm) {
     for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
         if (jm->jobs[i].is_running) {
@@ -115,6 +121,7 @@ static void kill_running_jobs_on_disconnect(JobManager *jm) {
     jm->count = 0;
 }
 
+/* main event loop: poll scheduler socket + stdin, manage active jobs, send heartbeats */
 static void run_worker_loop(WorkerContext *ctx) {
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
@@ -130,6 +137,7 @@ static void run_worker_loop(WorkerContext *ctx) {
     }
 
     while (ctx->running) {
+        /* sec 4e: on DRAINING, notify scheduler once and exit cleanly once 0 jobs remain */
         if (ctx->draining) {
             if (!drain_notified) {
                 log_line(tag, "Draining initiated locally.");
@@ -137,7 +145,8 @@ static void run_worker_loop(WorkerContext *ctx) {
                 drain_notified = true;
             }
             if (job_manager_active_count(&g_job_mgr) == 0) {
-                usleep(50000); /* Ensure drain notification is flushed over TCP */
+                /* tiny sleep lets MSG_WORKER_DRAIN_NOTIFY flush before TCP close */
+                usleep(50000);
                 log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
@@ -145,10 +154,11 @@ static void run_worker_loop(WorkerContext *ctx) {
             }
         }
 
-        /* Check running job timeouts, reap finished processes, and stream new output */
+        /* enforce wall-clock deadlines, reap finished children, and stream output logs */
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
         job_manager_stream_output(&g_job_mgr, ctx);
 
+        /* watch both scheduler TCP socket and optional admin stdin */
         pfd[0].fd = ctx->sock_fd;
         pfd[0].events = POLLIN;
         pfd[0].revents = 0;
@@ -157,17 +167,18 @@ static void run_worker_loop(WorkerContext *ctx) {
         pfd[1].events = POLLIN;
         pfd[1].revents = 0;
 
-        int poll_res = poll(pfd, 2, 100); /* 100 ms tick for fast event handling */
+        /* 100ms poll tick keeps timeout checks, output streaming, and checkpoint scans responsive */
+        int poll_res = poll(pfd, 2, 100);
         if (poll_res < 0) {
             if (errno == EINTR) continue;
             break;
         }
 
-        /* Check stdin for admin commands like "drain" */
+        /* check local worker console for 'drain' command */
         if (stdin_open && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             char line[128];
             if (fgets(line, sizeof(line), stdin)) {
-                /* Strip trailing whitespace/newlines */
+                /* trim whitespace around command */
                 size_t len = strlen(line);
                 while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ' || line[len - 1] == '\t')) {
                     line[--len] = '\0';
@@ -187,7 +198,7 @@ static void run_worker_loop(WorkerContext *ctx) {
             }
         }
 
-        /* Check socket for scheduler messages */
+        /* handle incoming control messages from scheduler */
         if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             MsgHeader hdr;
             void *payload = NULL;
@@ -199,11 +210,12 @@ static void run_worker_loop(WorkerContext *ctx) {
                 ctx->sock_fd = -1;
                 ctx->registered = false;
 
-                /* Kill any running child jobs on connection drop as per spec */
+                /* sec 2b: kill local jobs before reconnecting as a fresh worker */
                 kill_running_jobs_on_disconnect(&g_job_mgr);
-                break; /* Break out to reconnect */
+                break;
             }
 
+            /* dispatch new job, preload checkpoint state, kill canceled job, or migrate job */
             if (hdr.msg_type == MSG_WORKER_JOB_DISPATCH && payload &&
                 hdr.payload_len >= sizeof(JobDispatchPayload)) {
                 job_manager_start_job(&g_job_mgr, ctx, (JobDispatchPayload *)payload, hdr.payload_len);
@@ -227,12 +239,12 @@ static void run_worker_loop(WorkerContext *ctx) {
             if (payload) free(payload);
         }
 
-        /* Check again after socket events */
+        /* tick job watchers again right after handling scheduler commands */
         job_manager_check_timeouts_and_reap(&g_job_mgr, ctx);
         job_manager_stream_output(&g_job_mgr, ctx);
         job_manager_check_checkpoints(&g_job_mgr, ctx);
 
-        /* Send heartbeat every 2 seconds with CPU load and per-job telemetry (Section 4C & 5D) */
+        /* sec 4c & 5d: emit periodic heartbeat with host CPU load and per-job telemetry */
         time_t now = time(NULL);
         if (now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC) {
             if (job_manager_send_heartbeat(&g_job_mgr, ctx) < 0) {
@@ -249,13 +261,14 @@ static void run_worker_loop(WorkerContext *ctx) {
 }
 
 int main(int argc, char *argv[]) {
+    /* initialize worker state, active-job table, and local binary cache folder */
     memset(&g_ctx, 0, sizeof(g_ctx));
     job_manager_init(&g_job_mgr);
     worker_cache_init(NULL);
     g_ctx.discovery_port = DEFAULT_DISCOVERY_PORT;
     g_ctx.running = true;
 
-    /* Parse CLI */
+    /* parse optional positional <scheduler_ip> <scheduler_port> fallback before dashed flags */
     int idx = 1;
     if (idx < argc && argv[idx][0] != '-') {
         strncpy(g_ctx.fallback_ip, argv[idx++], sizeof(g_ctx.fallback_ip) - 1);
@@ -264,6 +277,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* parse hardware capacity flags (-cores, -ram, -gpu) and discovery port */
     while (idx < argc) {
         if (strcmp(argv[idx], "-cores") == 0 && idx + 1 < argc) {
             g_ctx.cores = atoi(argv[++idx]);
@@ -286,27 +300,26 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Check for root privileges (Section 5A) */
+    /* sec 5a: warn early when started unprivileged since setuid("nobody") requires root */
     if (geteuid() != 0) {
         log_line("WORKER", "Warning: Running without sudo/root. Jobs will run without privilege-dropping.");
     }
 
-    /* Clamp capacity with warnings (Section 2B) */
+    /* clamp advertised cores and RAM down to actual host specs */
     clamp_resources(&g_ctx.cores, &g_ctx.ram_mb);
 
-    /* Signal handlers */
+    /* wire SIGINT/SIGTERM to trigger graceful worker drain */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sigint_handler;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    /* Connection and reconnect loop */
+    /* outer reconnect loop keeps trying to reach scheduler unless discovery fails with no fallback */
     while (g_ctx.running) {
         if (worker_connect_and_register(&g_ctx) == 0) {
             run_worker_loop(&g_ctx);
         } else {
-            /* If discovery failed and no fallback, exit */
             if (g_ctx.fallback_ip[0] == '\0' || g_ctx.fallback_port <= 0) {
                 return 1;
             }

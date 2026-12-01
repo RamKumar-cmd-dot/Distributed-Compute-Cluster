@@ -7,6 +7,13 @@
 #include "telemetry.h"
 #include <sys/types.h>
 #include <stdbool.h>
+#include <time.h>
+
+static inline uint64_t worker_get_time_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 #define MAX_ACTIVE_WORKER_JOBS 64
 
@@ -22,16 +29,16 @@ typedef struct {
     time_t start_time;
     bool is_running;
     bool killed_by_watchdog;
-    bool cancelled;            /* Marked when cancelled by user/scheduler */
-    off_t log_offset;          /* Current offset in output.log */
-    uint64_t last_tail_ms;     /* Timestamp (ms) when output was last read */
-    JobTelemetry last_telemetry; /* Live OS resource telemetry */
-    uint32_t peak_ram_mb;      /* Peak RAM observed during lifetime */
-    time_t last_cp_mtime;      /* File modification time of checkpoint */
-    long last_cp_mtime_nsec;   /* Sub-second mtime */
-    off_t last_cp_size;        /* Checkpoint file size */
-    int latest_checkpoint_num; /* Current checkpoint number */
-    uint64_t last_cp_check_ms; /* Timestamp (ms) of last checkpoint stat */
+    bool cancelled;            /* marked when killed via cancel */
+    off_t log_offset;          /* bytes already sent from output.log */
+    uint64_t last_tail_ms;
+    JobTelemetry last_telemetry;
+    uint32_t peak_ram_mb;
+    time_t last_cp_mtime;
+    long last_cp_mtime_nsec;
+    off_t last_cp_size;
+    int latest_checkpoint_num;
+    uint64_t last_cp_check_ms;
 } ActiveJob;
 
 typedef struct {
@@ -54,4 +61,4 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);
 int job_manager_active_count(JobManager *jm);
 int cleanup_job_directory(int job_id);
 
-#endif /* OSN_WORKER_JOB_RUNNER_H */
+#endif

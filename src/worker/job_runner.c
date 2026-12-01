@@ -10,14 +10,10 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <libgen.h>
-#include <dirent.h>
-#include <time.h>
-#include <pwd.h>
 #if defined(__APPLE__)
 #include <libkern/OSByteOrder.h>
 #define htobe64(x) OSSwapHostToBigInt64(x)
@@ -25,48 +21,12 @@
 #include <endian.h>
 #endif
 
-static uint64_t get_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
-}
-
-static int remove_dir_recursive(const char *path) {
-    DIR *d = opendir(path);
-    if (!d) {
-        return (errno == ENOENT) ? 0 : -1;
-    }
-
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
-        }
-        char subpath[1024];
-        snprintf(subpath, sizeof(subpath), "%s/%s", path, ent->d_name);
-        struct stat st;
-        if (lstat(subpath, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                remove_dir_recursive(subpath);
-            } else {
-                unlink(subpath);
-            }
-        }
-    }
-    closedir(d);
-    return rmdir(path);
-}
-
-int cleanup_job_directory(int job_id) {
-    char dir_path[512];
-    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
-    return remove_dir_recursive(dir_path);
-}
-
+/* zero-initialize active job table */
 void job_manager_init(JobManager *jm) {
     memset(jm, 0, sizeof(*jm));
 }
 
+/* count how many job slots are currently marked running */
 int job_manager_active_count(JobManager *jm) {
     int count = 0;
     for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
@@ -77,158 +37,14 @@ int job_manager_active_count(JobManager *jm) {
     return count;
 }
 
-void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx) {
-    if (!ctx || ctx->sock_fd < 0) return;
-
-    char log_path[512];
-    snprintf(log_path, sizeof(log_path), "/tmp/osn_job_%d/output.log", aj->job_id);
-
-    int fd = open(log_path, O_RDONLY);
-    if (fd < 0) return;
-
-    if (lseek(fd, aj->log_offset, SEEK_SET) < 0) {
-        close(fd);
-        return;
-    }
-
-    char chunk[4096];
-    ssize_t n = 0;
-    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
-        char packet[sizeof(JobOutputPayload) + sizeof(chunk)];
-        JobOutputPayload *out_p = (JobOutputPayload *)packet;
-        out_p->job_id = htonl(aj->job_id);
-        out_p->chunk_len = htonl((uint32_t)n);
-        memcpy(packet + sizeof(JobOutputPayload), chunk, (size_t)n);
-
-        send_msg(ctx->sock_fd, MSG_WORKER_JOB_OUTPUT, STATUS_OK, packet,
-                 (uint32_t)(sizeof(JobOutputPayload) + (size_t)n));
-        aj->log_offset += n;
-    }
-
-    close(fd);
-    aj->last_tail_ms = get_time_ms();
-}
-
-void job_manager_stream_output(JobManager *jm, WorkerContext *ctx) {
-    uint64_t now_ms = get_time_ms();
-    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-        ActiveJob *aj = &jm->jobs[i];
-        if (aj->is_running) {
-            if (now_ms - aj->last_tail_ms >= 500) {
-                job_manager_stream_output_for_job(aj, ctx);
-
-                /* Periodically refresh telemetry snapshot and peak RAM */
-                JobTelemetry telem;
-                if (read_process_telemetry(aj->pid, &telem) == 0) {
-                    aj->last_telemetry = telem;
-                    if (telem.current_ram_mb > aj->peak_ram_mb) {
-                        aj->peak_ram_mb = telem.current_ram_mb;
-                    }
-                }
-            }
-        }
-    }
-}
-
-void job_manager_check_checkpoint_for_job(ActiveJob *aj, WorkerContext *ctx, bool force_check) {
-    if (!aj || !aj->is_running || !ctx || ctx->sock_fd < 0) return;
-
-    uint64_t now_ms = get_time_ms();
-    if (!force_check && (now_ms - aj->last_cp_check_ms < 200)) {
-        return;
-    }
-    aj->last_cp_check_ms = now_ms;
-
-    char state_path[1024];
-    snprintf(state_path, sizeof(state_path), "/tmp/osn_job_%d/checkpoint/state", aj->job_id);
-
-    struct stat st;
-    if (stat(state_path, &st) != 0) {
-        return;
-    }
-
-    bool modified = false;
-    if (st.st_mtime != aj->last_cp_mtime ||
-        st.st_mtim.tv_nsec != aj->last_cp_mtime_nsec ||
-        st.st_size != aj->last_cp_size) {
-        modified = true;
-    }
-
-    if (!modified) {
-        return;
-    }
-
-    aj->last_cp_mtime = st.st_mtime;
-    aj->last_cp_mtime_nsec = st.st_mtim.tv_nsec;
-    aj->last_cp_size = st.st_size;
-
-    int fd = open(state_path, O_RDONLY);
-    if (fd < 0) return;
-
-    size_t file_sz = (size_t)st.st_size;
-    char *data_buf = malloc(file_sz + 1);
-    if (!data_buf) {
-        close(fd);
-        return;
-    }
-
-    ssize_t n = read(fd, data_buf, file_sz);
-    close(fd);
-
-    if (n <= 0) {
-        free(data_buf);
-        return;
-    }
-    data_buf[n] = '\0';
-
-    int dummy_val = 0, parsed_cp = 0;
-    if (sscanf(data_buf, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
-        aj->latest_checkpoint_num = parsed_cp;
-    } else if (sscanf(data_buf, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
-        aj->latest_checkpoint_num = parsed_cp;
-    } else if (aj->latest_checkpoint_num > 0) {
-        aj->latest_checkpoint_num++;
-    } else {
-        aj->latest_checkpoint_num = 1;
-    }
-
-    size_t total_len = sizeof(WorkerCheckpointDataPayload) + (size_t)n;
-    char *pkt = malloc(total_len);
-    if (pkt) {
-        WorkerCheckpointDataPayload *cp_hdr = (WorkerCheckpointDataPayload *)pkt;
-        cp_hdr->worker_id = htonl(ctx->id);
-        cp_hdr->job_id = htonl(aj->job_id);
-        cp_hdr->checkpoint_num = htonl(aj->latest_checkpoint_num);
-        cp_hdr->checkpoint_size = htonl((uint32_t)n);
-        memcpy(pkt + sizeof(WorkerCheckpointDataPayload), data_buf, (size_t)n);
-
-        send_msg(ctx->sock_fd, MSG_WORKER_CHECKPOINT_DATA, STATUS_OK, pkt, (uint32_t)total_len);
-        free(pkt);
-
-        char tag[32];
-        snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
-        log_line(tag, "Job %d: Sent checkpoint #%d (%zd bytes) to scheduler",
-                 aj->job_id, aj->latest_checkpoint_num, n);
-    }
-
-    free(data_buf);
-}
-
-void job_manager_check_checkpoints(JobManager *jm, WorkerContext *ctx) {
-    if (!jm || !ctx || ctx->sock_fd < 0) return;
-    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-        if (jm->jobs[i].is_running) {
-            job_manager_check_checkpoint_for_job(&jm->jobs[i], ctx, false);
-        }
-    }
-}
-
+/* sec 4c & 5d: package worker CPU load and per-job RAM/fault/CPU telemetry into heartbeat packet */
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     if (!ctx || ctx->sock_fd < 0) return -1;
 
     int cpu_load = worker_get_cpu_load(ctx->cores);
     int active_count = job_manager_active_count(jm);
 
+    /* allocate flat buffer holding fixed heartbeat header plus active_count telemetry entries */
     size_t total_payload_len = sizeof(WorkerHeartbeatPayload) +
                                (size_t)active_count * sizeof(JobTelemetryItem);
     char *buf = malloc(total_payload_len);
@@ -239,6 +55,7 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     hb->cpu_load = htonl(cpu_load);
     hb->running_jobs_count = htonl(active_count);
 
+    /* sample /proc telemetry for every live job and refresh its peak RAM watermark */
     JobTelemetryItem *items = (JobTelemetryItem *)(buf + sizeof(WorkerHeartbeatPayload));
     int idx = 0;
     for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
@@ -264,88 +81,11 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     return ret;
 }
 
-int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const WorkerCheckpointDataPayload *payload, uint32_t total_len) {
-    if (!payload || total_len < sizeof(WorkerCheckpointDataPayload)) {
-        return -1;
-    }
-
-    int job_id = ntohl(payload->job_id);
-    if (job_id <= 0 || job_id > 1000000) job_id = payload->job_id;
-
-    int cp_num = ntohl(payload->checkpoint_num);
-    if (cp_num < 0 || cp_num > 1000000) cp_num = payload->checkpoint_num;
-
-    uint32_t cp_sz = ntohl(payload->checkpoint_size);
-    if (cp_sz > 10000000) cp_sz = payload->checkpoint_size;
-
-    if (total_len < sizeof(WorkerCheckpointDataPayload) + cp_sz) {
-        return -1;
-    }
-
-    const char *data = (const char *)payload + sizeof(WorkerCheckpointDataPayload);
-
-    char tag[32];
-    snprintf(tag, sizeof(tag), "WORKER %d", ctx ? ctx->id : 0);
-    log_line(tag, "Job %d: Received checkpoint #%d (%u bytes) from scheduler",
-             job_id, cp_num, cp_sz);
-
-    /* Ensure job checkpoint directory exists (Section 14) */
-    setup_job_checkpoint_dir(job_id);
-
-    char cp_dir[512];
-    snprintf(cp_dir, sizeof(cp_dir), "/tmp/osn_job_%d/checkpoint", job_id);
-
-    char tmp_state[1024];
-    char final_state[1024];
-    snprintf(tmp_state, sizeof(tmp_state), "%s/state.tmp", cp_dir);
-    snprintf(final_state, sizeof(final_state), "%s/state", cp_dir);
-
-    int fd = open(tmp_state, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd >= 0) {
-        if (cp_sz > 0 && data) {
-            ssize_t written = 0;
-            while ((size_t)written < cp_sz) {
-                ssize_t w = write(fd, data + written, cp_sz - written);
-                if (w <= 0) break;
-                written += w;
-            }
-        }
-        close(fd);
-        rename(tmp_state, final_state);
-        chmod(final_state, 0666);
-
-        if (geteuid() == 0) {
-            struct passwd *pw = getpwnam("nobody");
-            if (pw) {
-                if (chown(final_state, pw->pw_uid, pw->pw_gid) < 0) {
-                    /* continue */
-                }
-            }
-        }
-    }
-
-    /* If job is already active in manager, update its metadata */
-    if (jm) {
-        for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-            if (jm->jobs[i].job_id == job_id) {
-                jm->jobs[i].latest_checkpoint_num = cp_num;
-                struct stat st;
-                if (stat(final_state, &st) == 0) {
-                    jm->jobs[i].last_cp_mtime = st.st_mtime;
-                    jm->jobs[i].last_cp_mtime_nsec = st.st_mtim.tv_nsec;
-                    jm->jobs[i].last_cp_size = st.st_size;
-                }
-                break;
-            }
-        }
-    }
-
-    return 0;
-}
-
+/* sec 5a & 13: resolve executable (cache / payload / PATH), fork sandboxed child, and start tracking job */
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch, uint32_t total_payload_len) {
     if (!jm || !ctx || !dispatch) return -1;
 
+    /* find a free active-job slot */
     int slot = -1;
     for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
         if (!jm->jobs[i].is_running) {
@@ -354,10 +94,11 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         }
     }
     if (slot < 0) {
-        log_line(ctx->id > 0 ? "WORKER" : "WORKER", "Error: Worker job capacity full (%d jobs)", MAX_ACTIVE_WORKER_JOBS);
+        log_line("WORKER", "Error: Worker job capacity full (%d jobs)", MAX_ACTIVE_WORKER_JOBS);
         return -1;
     }
 
+    /* unpack dispatch metadata (network byte order with host-order guard) */
     int job_id = ntohl(dispatch->job_id);
     if (job_id <= 0) job_id = dispatch->job_id;
 
@@ -378,7 +119,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
 
-    /* Determine if this is a bare PATH command (e.g. "ls", "grep") */
+    /* treat bare command names without slashes or hashes (e.g. 'sleep 5', 'echo hi') as PATH commands */
     bool is_path = dispatch->is_path_command;
     if (!is_path && strchr(dispatch->binary_name, '/') == NULL &&
         dispatch->binary_hash[0] == '\0' && bin_size == 0 && !dispatch->is_cached) {
@@ -395,15 +136,14 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     char exec_source_path[MAX_PATH_LEN] = {0};
 
     if (is_path) {
-        /* Bare PATH command: no cache or binary transfer */
         log_line(tag, "Job %d: Path command '%s'", job_id, dispatch->binary_name);
     } else {
-        /* Check binary source: over-the-wire payload, cache hit, or local fallback */
+        /* sec 13: obtain binary from attached bytes, local cache, or direct filesystem path */
         if (bin_size > 0 && total_payload_len >= sizeof(JobDispatchPayload) + bin_size) {
             const void *bin_data = (const char *)dispatch + sizeof(JobDispatchPayload);
             char cached[MAX_PATH_LEN] = {0};
 
-            /* Evict LRU files if needed to accommodate incoming binary (Section 13) */
+            /* protect hashes currently running on this worker before running LRU cache eviction */
             const char *in_use_hashes[MAX_ACTIVE_WORKER_JOBS];
             int in_use_count = 0;
             for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
@@ -416,6 +156,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 worker_cache_send_report(ctx->sock_fd, ctx->id);
             }
 
+            /* save uploaded binary into local worker cache so future runs reuse it */
             if (worker_cache_store(dispatch->binary_name, dispatch->binary_hash, bin_data, bin_size,
                                    cached, sizeof(cached)) == 0) {
                 log_line(tag, "Job %d: Received and cached binary %s (%u bytes, hash %s)",
@@ -426,13 +167,14 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 return -1;
             }
         } else if (dispatch->is_cached) {
+            /* scheduler expected binary in our cache: verify on disk */
             char cached[MAX_PATH_LEN] = {0};
             if (worker_cache_lookup(dispatch->binary_name, dispatch->binary_hash, cached, sizeof(cached)) == 0) {
                 log_line(tag, "Job %d: Using cached binary %s (hash %s) -> %s",
                          job_id, dispatch->binary_name, dispatch->binary_hash, cached);
                 snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
             } else {
-                /* Cache miss! */
+                /* cache file was deleted/evicted externally: ask scheduler to re-send with payload */
                 log_line(tag, "Job %d: Cache miss! Binary %s (hash %s) not found in cache",
                          job_id, dispatch->binary_name, dispatch->binary_hash);
                 if (ctx->sock_fd >= 0) {
@@ -447,7 +189,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 return -1;
             }
         } else {
-            /* Local file fallback for tests/local development */
+            /* legacy/local-file path fallback when dispatch has no embedded binary bytes */
             char first_tok[MAX_PATH_LEN];
             snprintf(first_tok, sizeof(first_tok), "%s", dispatch->binary_name);
             char *sp = strchr(first_tok, ' ');
@@ -492,6 +234,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     strncpy(bin_path, dispatch->binary_name, sizeof(bin_path) - 1);
     bin_path[sizeof(bin_path) - 1] = '\0';
 
+    /* fork isolated worker child process */
     pid_t pid = fork();
     if (pid < 0) {
         log_line(tag, "Error: fork() failed for Job %d: %s", job_id, strerror(errno));
@@ -499,8 +242,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     }
 
     if (pid == 0) {
-        /* Child process */
-        /* Determine executable path and arguments first */
+        /* child: tokenize command + CLI arguments */
         char path_buf[512];
         strncpy(path_buf, bin_path, sizeof(path_buf) - 1);
         path_buf[sizeof(path_buf) - 1] = '\0';
@@ -520,12 +262,13 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
 
         char *exec_cmd = args[0];
 
-        /* Setup the 5 sandbox steps and output redirection to output.log */
+        /* sec 5a & 5b: build /tmp/osn_job_<id>, drop to nobody, set rlimits, redirect stdout/stderr */
         const char *sb_bin = (exec_source_path[0] != '\0') ? exec_source_path : exec_cmd;
         if (setup_child_sandbox(job_id, sb_bin, is_path, time_sec, ram_mb) < 0) {
             _exit(1);
         }
 
+        /* execute the local sandbox copy ('./<name>') rather than original cache/client path */
         if (!is_path) {
             char name_copy[512];
             strncpy(name_copy, exec_cmd, sizeof(name_copy) - 1);
@@ -533,7 +276,6 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
             char local_exec[512];
             snprintf(local_exec, sizeof(local_exec), "./%s", bname);
 
-            /* If local copied binary exists and is executable, run it */
             if (access(local_exec, X_OK) == 0) {
                 exec_cmd = local_exec;
                 args[0] = local_exec;
@@ -541,11 +283,11 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         }
 
         execvp(exec_cmd, args);
-        /* If execvp fails, exit with 127 as per spec */
+        /* only reached if execvp failed (exit 127 signals command not found) */
         _exit(127);
     }
 
-    /* Parent process */
+    /* parent: initialize tracking slot for running child */
     ActiveJob *aj = &jm->jobs[slot];
     memset(aj, 0, sizeof(*aj));
     aj->job_id = job_id;
@@ -561,10 +303,10 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->killed_by_watchdog = false;
     aj->cancelled = false;
     aj->log_offset = 0;
-    aj->last_tail_ms = get_time_ms();
-    aj->last_cp_check_ms = get_time_ms();
+    aj->last_tail_ms = worker_get_time_ms();
+    aj->last_cp_check_ms = worker_get_time_ms();
 
-    /* If checkpoint already placed by scheduler, track initial mtime (Section 14) */
+    /* snapshot pre-loaded checkpoint mtime so watcher won't re-upload restored state unchanged */
     char init_state[1024];
     snprintf(init_state, sizeof(init_state), "/tmp/osn_job_%d/checkpoint/state", job_id);
     struct stat init_st;
@@ -575,7 +317,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     }
     jm->count++;
 
-    /* Mark program as used when job starts from it (Section 13) */
+    /* refresh cache mtime for LRU ordering */
     if (!is_path) {
         worker_cache_mark_used(dispatch->binary_name, dispatch->binary_hash);
     }
@@ -583,6 +325,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     return 0;
 }
 
+/* sec 5c: forcibly kill a running job on user cancel, flush logs, and report CANCELLED */
 int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     if (!jm || !ctx) return -1;
     char tag[32];
@@ -594,15 +337,16 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             aj->cancelled = true;
             log_line(tag, "Cancelling Job %d (PID %d)...", aj->job_id, aj->pid);
 
-            /* Kill with SIGKILL and reap with waitpid to prevent zombies (Section 5C) */
+            /* sec 5c: SIGKILL process group + blocking waitpid so zero zombies remain */
             kill(-aj->pid, SIGKILL);
             kill(aj->pid, SIGKILL);
             int status = 0;
             waitpid(aj->pid, &status, 0);
 
-            /* Flush any remainder from output.log before final report */
+            /* stream any final bytes written before SIGKILL */
             job_manager_stream_output_for_job(aj, ctx);
 
+            /* send CANCELLED status + peak RAM back to scheduler */
             JobStatusUpdatePayload upd;
             memset(&upd, 0, sizeof(upd));
             upd.job_id = htonl(aj->job_id);
@@ -617,7 +361,6 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             log_line(tag, "Job %d cancelled on worker. Diagnosis: %s",
                      aj->job_id, upd.diagnosis);
 
-            /* Clean up /tmp/osn_job_<JobID> after final report (Section 5A) */
             cleanup_job_directory(aj->job_id);
 
             aj->is_running = false;
@@ -630,69 +373,12 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     return -1;
 }
 
-int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
-    if (!jm || !ctx) return -1;
-    char tag[32];
-    snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
-
-    for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-        ActiveJob *aj = &jm->jobs[i];
-        if (aj->is_running && aj->job_id == job_id) {
-            log_line(tag, "Migrating Job %d (PID %d): Sending SIGTERM...", aj->job_id, aj->pid);
-
-            /* Step 1: Send SIGTERM to give the process a chance to save final checkpoint (Section 14) */
-            kill(-aj->pid, SIGTERM);
-            kill(aj->pid, SIGTERM);
-
-            /* Step 2: Wait up to 2.0 seconds for clean exit or final checkpoint */
-            uint64_t start_wait = get_time_ms();
-            bool exited = false;
-            int status = 0;
-
-            while (get_time_ms() - start_wait < 2000) {
-                pid_t res = waitpid(aj->pid, &status, WNOHANG);
-                if (res == aj->pid) {
-                    exited = true;
-                    break;
-                }
-                /* Stream any logs produced during exit */
-                job_manager_stream_output_for_job(aj, ctx);
-                /* Immediately force-check and transmit updated checkpoint to scheduler (Section 14) */
-                job_manager_check_checkpoint_for_job(aj, ctx, true);
-                usleep(50000); /* 50 ms */
-            }
-
-            /* Step 3: If not exited within 2 seconds, send SIGKILL (Section 14) */
-            if (!exited) {
-                log_line(tag, "Job %d did not exit within 2 seconds of SIGTERM; sending SIGKILL...", aj->job_id);
-                kill(-aj->pid, SIGKILL);
-                kill(aj->pid, SIGKILL);
-                waitpid(aj->pid, &status, 0);
-            }
-
-            /* Final check and send for any last checkpoint written */
-            job_manager_check_checkpoint_for_job(aj, ctx, true);
-            job_manager_stream_output_for_job(aj, ctx);
-
-            /* Clean up directory on this worker */
-            cleanup_job_directory(aj->job_id);
-
-            aj->is_running = false;
-            jm->count--;
-
-            log_line(tag, "Job %d stopped for migration and cleaned up.", aj->job_id);
-            return 0;
-        }
-    }
-
-    log_line(tag, "Cannot migrate Job %d: job not found or not running.", job_id);
-    return -1;
-}
-
+/* alias for cancel_job */
 int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     return job_manager_cancel_job(jm, ctx, job_id);
 }
 
+/* enforce wall-clock limits, non-blocking reap finished jobs, decode signals, and notify scheduler */
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
     time_t now = time(NULL);
     char tag[32];
@@ -702,7 +388,7 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
         ActiveJob *aj = &jm->jobs[i];
         if (!aj->is_running) continue;
 
-        /* Wall-clock deadline enforcement (Section 5A) */
+        /* sec 5a: wall-clock watchdog (catches sleep/IO-bound jobs that RLIMIT_CPU misses) */
         if (aj->time_limit_sec > 0 && (now - aj->start_time >= aj->time_limit_sec) && !aj->killed_by_watchdog) {
             log_line(tag, "Job %d wall-clock timeout exceeded (%ds limit). Sending SIGKILL...",
                      aj->job_id, aj->time_limit_sec);
@@ -710,12 +396,11 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             kill(aj->pid, SIGKILL);
         }
 
-        /* Non-blocking reap */
+        /* poll waitpid(WNOHANG) to reap child immediately when it exits */
         int status = 0;
         pid_t res = waitpid(aj->pid, &status, WNOHANG);
         if (res == aj->pid) {
-            /* Child terminated */
-            /* Flush any remaining output from output.log before status report (Section 5B) */
+            /* flush any remaining stdout/stderr before emitting terminal status */
             job_manager_stream_output_for_job(aj, ctx);
 
             JobStatusUpdatePayload upd;
@@ -727,6 +412,7 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             int term_signal = 0;
             JobState state = JOB_STATE_COMPLETED;
 
+            /* translate waitpid exit/signal status into human diagnosis string */
             if (aj->cancelled) {
                 state = JOB_STATE_CANCELLED;
                 term_signal = SIGKILL;
@@ -758,6 +444,7 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
                 exit_code = 128 + term_signal;
                 upd.exit_code = htonl(exit_code);
 
+                /* spell out common fatal signals cleanly for client status/events */
                 switch (term_signal) {
                     case SIGSEGV:
                         snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Terminated by signal 11 (SIGSEGV - Segmentation Fault)");
@@ -818,7 +505,7 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             log_line(tag, "Job %d finished (%s). Diagnosis: %s",
                      aj->job_id, job_state_str(state), upd.diagnosis);
 
-            /* Clean up /tmp/osn_job_<JobID> after final report is sent (Section 5A) */
+            /* remove temporary /tmp/osn_job_<id> directory only after reporting status */
             cleanup_job_directory(aj->job_id);
 
             aj->is_running = false;

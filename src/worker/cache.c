@@ -1,6 +1,7 @@
 #include "cache.h"
 #include "log.h"
 #include "socket_helper.h"
+#include "sha1.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,142 +21,19 @@ static bool s_initialized = false;
 static unsigned int s_tmp_counter = 0;
 static uint64_t s_cache_limit_bytes = (uint64_t)DEFAULT_CACHE_SIZE_MB * 1024ULL * 1024ULL;
 
-/* ---------------- SHA-1 Implementation (RFC 3174) ---------------- */
-typedef struct {
-    uint32_t state[5];
-    uint32_t count[2];
-    uint8_t buffer[64];
-} SHA1Context;
-
-#define SHA1_ROTL(bits, word) (((word) << (bits)) | ((word) >> (32 - (bits))))
-
-static void sha1_transform(uint32_t state[5], const uint8_t buffer[64]) {
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
-    uint32_t w[80];
-
-    for (int t = 0; t < 16; t++) {
-        w[t] = ((uint32_t)buffer[t * 4] << 24) |
-               ((uint32_t)buffer[t * 4 + 1] << 16) |
-               ((uint32_t)buffer[t * 4 + 2] << 8) |
-               ((uint32_t)buffer[t * 4 + 3]);
-    }
-    for (int t = 16; t < 80; t++) {
-        w[t] = SHA1_ROTL(1, w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]);
-    }
-
-    for (int t = 0; t < 20; t++) {
-        uint32_t temp = SHA1_ROTL(5, a) + ((b & c) | ((~b) & d)) + e + w[t] + 0x5A827999;
-        e = d; d = c; c = SHA1_ROTL(30, b); b = a; a = temp;
-    }
-    for (int t = 20; t < 40; t++) {
-        uint32_t temp = SHA1_ROTL(5, a) + (b ^ c ^ d) + e + w[t] + 0x6ED9EBA1;
-        e = d; d = c; c = SHA1_ROTL(30, b); b = a; a = temp;
-    }
-    for (int t = 40; t < 60; t++) {
-        uint32_t temp = SHA1_ROTL(5, a) + ((b & c) | (b & d) | (c & d)) + e + w[t] + 0x8F1BBCDC;
-        e = d; d = c; c = SHA1_ROTL(30, b); b = a; a = temp;
-    }
-    for (int t = 60; t < 80; t++) {
-        uint32_t temp = SHA1_ROTL(5, a) + (b ^ c ^ d) + e + w[t] + 0xCA62C1D6;
-        e = d; d = c; c = SHA1_ROTL(30, b); b = a; a = temp;
-    }
-
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
-}
-
-static void sha1_init(SHA1Context *ctx) {
-    ctx->state[0] = 0x67452301;
-    ctx->state[1] = 0xEFCDAB89;
-    ctx->state[2] = 0x98BADCFE;
-    ctx->state[3] = 0x10325476;
-    ctx->state[4] = 0xC3D2E1F0;
-    ctx->count[0] = ctx->count[1] = 0;
-}
-
-static void sha1_update(SHA1Context *ctx, const uint8_t *data, size_t len) {
-    uint32_t j = (ctx->count[0] >> 3) & 63;
-    if ((ctx->count[0] += (uint32_t)(len << 3)) < (len << 3)) {
-        ctx->count[1]++;
-    }
-    ctx->count[1] += (uint32_t)(len >> 29);
-
-    size_t i = 0;
-    if ((j + len) > 63) {
-        memcpy(&ctx->buffer[j], data, (i = 64 - j));
-        sha1_transform(ctx->state, ctx->buffer);
-        for (; i + 63 < len; i += 64) {
-            sha1_transform(ctx->state, &data[i]);
-        }
-        j = 0;
-    }
-    memcpy(&ctx->buffer[j], &data[i], len - i);
-}
-
-static void sha1_final(SHA1Context *ctx, uint8_t digest[20]) {
-    uint8_t finalcount[8];
-    for (int i = 0; i < 8; i++) {
-        finalcount[i] = (uint8_t)((ctx->count[(i >= 4 ? 0 : 1)] >> ((3 - (i & 3)) * 8)) & 255);
-    }
-    uint8_t c = 0x80;
-    sha1_update(ctx, &c, 1);
-    while ((ctx->count[0] & 504) != 448) {
-        c = 0x00;
-        sha1_update(ctx, &c, 1);
-    }
-    sha1_update(ctx, finalcount, 8);
-    for (int i = 0; i < 20; i++) {
-        digest[i] = (uint8_t)((ctx->state[i >> 2] >> ((3 - (i & 3)) * 8)) & 255);
-    }
-}
-
+/* compute SHA-1 hex digest of an in-memory binary buffer */
 int worker_cache_sha1_buffer(const void *data, size_t size, char *out_hex) {
-    if (!out_hex) return -1;
-    SHA1Context ctx;
-    sha1_init(&ctx);
-    if (data && size > 0) {
-        sha1_update(&ctx, (const uint8_t *)data, size);
-    }
-    uint8_t digest[20];
-    sha1_final(&ctx, digest);
-    for (int i = 0; i < 20; i++) {
-        snprintf(out_hex + i * 2, 3, "%02x", digest[i]);
-    }
-    out_hex[40] = '\0';
-    return 0;
+    return sha1_buffer(data, size, out_hex);
 }
 
+/* compute SHA-1 hex digest by streaming a file on disk */
 int worker_cache_sha1_file(const char *filepath, char *out_hex) {
-    if (!filepath || !out_hex) return -1;
-    int fd = open(filepath, O_RDONLY);
-    if (fd < 0) return -1;
-
-    SHA1Context ctx;
-    sha1_init(&ctx);
-
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        sha1_update(&ctx, (const uint8_t *)buf, (size_t)n);
-    }
-    close(fd);
-    if (n < 0) return -1;
-
-    uint8_t digest[20];
-    sha1_final(&ctx, digest);
-    for (int i = 0; i < 20; i++) {
-        snprintf(out_hex + i * 2, 3, "%02x", digest[i]);
-    }
-    out_hex[40] = '\0';
-    return 0;
+    return sha1_file(filepath, out_hex);
 }
 
-/* ---------------- Cache Directory Management ---------------- */
-
+/* sec 13: initialize worker binary cache dir and byte budget */
 int worker_cache_init(const char *override_dir) {
+    /* pick explicit override dir, else OSN_CACHE_DIR env var, else ./cache */
     if (override_dir && override_dir[0] != '\0') {
         strncpy(s_cache_dir, override_dir, sizeof(s_cache_dir) - 1);
     } else {
@@ -168,7 +46,7 @@ int worker_cache_init(const char *override_dir) {
     }
     s_cache_dir[sizeof(s_cache_dir) - 1] = '\0';
 
-    /* Create cache folder if it does not exist */
+    /* create cache directory if it does not exist yet */
     struct stat st;
     if (stat(s_cache_dir, &st) < 0) {
         if (mkdir(s_cache_dir, 0755) < 0 && errno != EEXIST) {
@@ -177,6 +55,7 @@ int worker_cache_init(const char *override_dir) {
         }
     }
 
+    /* allow tests or operators to override default cache size limit via OSN_CACHE_SIZE_MB */
     const char *env_size = getenv("OSN_CACHE_SIZE_MB");
     if (env_size && env_size[0] != '\0') {
         int mb = atoi(env_size);
@@ -185,7 +64,6 @@ int worker_cache_init(const char *override_dir) {
         }
     }
 
-    /* If running as root, ensure cache directory is writable */
     if (geteuid() == 0) {
         chmod(s_cache_dir, 0777);
     }
@@ -194,6 +72,7 @@ int worker_cache_init(const char *override_dir) {
     return 0;
 }
 
+/* return active cache directory path, lazy-initializing if needed */
 const char *worker_cache_get_dir(void) {
     if (!s_initialized) {
         worker_cache_init(NULL);
@@ -201,10 +80,12 @@ const char *worker_cache_get_dir(void) {
     return s_cache_dir;
 }
 
+/* build canonical '<cache_dir>/<basename>_<sha1>' path for a binary */
 int worker_cache_get_path(const char *binary_name, const char *binary_hash, char *out_path, size_t out_len) {
     if (!binary_name || !out_path || out_len == 0) return -1;
 
     const char *cdir = worker_cache_get_dir();
+    /* strip command arguments and directory prefix to isolate the binary filename */
     char name_copy[MAX_PATH_LEN];
     strncpy(name_copy, binary_name, sizeof(name_copy) - 1);
     name_copy[sizeof(name_copy) - 1] = '\0';
@@ -225,6 +106,7 @@ int worker_cache_get_path(const char *binary_name, const char *binary_hash, char
     return 0;
 }
 
+/* write an in-memory binary buffer atomically into the cache (temp file -> fsync -> rename) */
 int worker_cache_store(const char *binary_name, const char *binary_hash,
                        const void *data, size_t size,
                        char *out_cached_path, size_t out_len) {
@@ -236,6 +118,7 @@ int worker_cache_store(const char *binary_name, const char *binary_hash,
         return -1;
     }
 
+    /* write into hidden temp file first so partial writes never look like valid cache hits */
     const char *cdir = worker_cache_get_dir();
     char tmp_path[MAX_PATH_LEN * 2];
     snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_bin_%d_%u_%ld",
@@ -247,6 +130,7 @@ int worker_cache_store(const char *binary_name, const char *binary_hash,
         return -1;
     }
 
+    /* flush entire payload buffer, handling EINTR / partial writes */
     const char *ptr = (const char *)data;
     size_t written = 0;
     while (written < size) {
@@ -260,6 +144,7 @@ int worker_cache_store(const char *binary_name, const char *binary_hash,
         written += (size_t)w;
     }
 
+    /* sync to disk and atomically swap into final cache key name */
     fsync(fd);
     close(fd);
     chmod(tmp_path, 0755);
@@ -279,6 +164,7 @@ int worker_cache_store(const char *binary_name, const char *binary_hash,
     return 0;
 }
 
+/* store a binary already saved on local disk atomically into the cache */
 int worker_cache_store_from_file(const char *binary_name, const char *binary_hash,
                                  const char *src_file,
                                  char *out_cached_path, size_t out_len) {
@@ -295,6 +181,7 @@ int worker_cache_store_from_file(const char *binary_name, const char *binary_has
         return -1;
     }
 
+    /* copy via hidden temp file so concurrent lookups never see a half-written binary */
     const char *cdir = worker_cache_get_dir();
     char tmp_path[MAX_PATH_LEN * 2];
     snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_bin_%d_%u_%ld",
@@ -342,13 +229,14 @@ int worker_cache_store_from_file(const char *binary_name, const char *binary_has
     return 0;
 }
 
+/* look up a cached executable matching name+hash (or hash-only / bare-name fallback) */
 int worker_cache_lookup(const char *binary_name, const char *binary_hash,
                         char *out_path, size_t out_len) {
     if (!binary_name || binary_name[0] == '\0') return -1;
 
     char path[MAX_PATH_LEN * 2];
 
-    /* 1. Check exact match: <cache_dir>/<bname>_<hash> */
+    /* 1. exact <basename>_<hash> match */
     if (worker_cache_get_path(binary_name, binary_hash, path, sizeof(path)) == 0) {
         if (access(path, X_OK) == 0) {
             if (out_path && out_len > 0) {
@@ -359,7 +247,7 @@ int worker_cache_lookup(const char *binary_name, const char *binary_hash,
         }
     }
 
-    /* 2. Fallback: <cache_dir>/<hash> */
+    /* 2. fallback: <hash> alone */
     if (binary_hash && binary_hash[0] != '\0') {
         const char *cdir = worker_cache_get_dir();
         snprintf(path, sizeof(path), "%s/%s", cdir, binary_hash);
@@ -372,7 +260,7 @@ int worker_cache_lookup(const char *binary_name, const char *binary_hash,
         }
     }
 
-    /* 3. Fallback: <cache_dir>/<bname> if binary_hash was empty */
+    /* 3. fallback: bare <basename> when hash omitted */
     if (!binary_hash || binary_hash[0] == '\0') {
         const char *cdir = worker_cache_get_dir();
         char name_copy[MAX_PATH_LEN];
@@ -395,6 +283,7 @@ int worker_cache_lookup(const char *binary_name, const char *binary_hash,
     return -1;
 }
 
+/* copy cached executable into job's sandbox directory and set permissions */
 int worker_cache_copy_to_sandbox(const char *cached_path, const char *target_bin_path) {
     if (!cached_path || !target_bin_path) return -1;
 
@@ -428,7 +317,7 @@ int worker_cache_copy_to_sandbox(const char *cached_path, const char *target_bin
     close(out_fd);
     chmod(target_bin_path, 0755);
 
-    /* If running as root, chown target binary to nobody */
+    /* chown sandbox copy to nobody so dropped-privilege child can execute it cleanly */
     if (geteuid() == 0) {
         struct passwd *pw = getpwnam("nobody");
         if (pw) {
@@ -441,16 +330,19 @@ int worker_cache_copy_to_sandbox(const char *cached_path, const char *target_bin
     return 0;
 }
 
+/* return active cache byte budget */
 uint64_t worker_cache_get_limit_bytes(void) {
     return s_cache_limit_bytes;
 }
 
+/* override active cache byte limit in MB */
 void worker_cache_set_limit_mb(int mb) {
     if (mb > 0) {
         s_cache_limit_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
     }
 }
 
+/* sum sizes of all visible regular files in cache directory */
 uint64_t worker_cache_get_total_size(void) {
     const char *cdir = worker_cache_get_dir();
     DIR *d = opendir(cdir);
@@ -471,16 +363,17 @@ uint64_t worker_cache_get_total_size(void) {
     return total;
 }
 
+/* bump cached entry's mtime/atime with nanosecond UTIME_NOW so LRU eviction knows it was just used */
 int worker_cache_mark_used(const char *binary_name, const char *binary_hash) {
     char path[MAX_PATH_LEN * 2];
     if (worker_cache_lookup(binary_name, binary_hash, path, sizeof(path)) != 0) {
         return -1;
     }
     struct timespec times[2];
-    times[0].tv_sec = time(NULL);
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = time(NULL);
-    times[1].tv_nsec = 0;
+    times[0].tv_sec = 0;
+    times[0].tv_nsec = UTIME_NOW;
+    times[1].tv_sec = 0;
+    times[1].tv_nsec = UTIME_NOW;
     return utimensat(AT_FDCWD, path, times, 0);
 }
 
@@ -490,14 +383,16 @@ typedef struct {
     char hash[MAX_HASH_LEN];
     uint64_t size;
     time_t last_used;
+    long last_used_nsec;
     bool is_protected;
 } CacheFileInfo;
 
+/* sec 13: evict oldest unused cache files when adding incoming_bytes would exceed cache budget */
 int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
                            const char **in_use_hashes, int in_use_count) {
     uint64_t total_size = worker_cache_get_total_size();
     if (total_size + incoming_bytes <= s_cache_limit_bytes) {
-        return 0; /* Fits comfortably within limit */
+        return 0; /* already fits inside cache budget */
     }
 
     const char *cdir = worker_cache_get_dir();
@@ -507,6 +402,7 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
     CacheFileInfo files[MAX_CACHE_ENTRIES];
     int count = 0;
 
+    /* scan cache folder and collect timestamps + sizes for all candidates */
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
         if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* */
@@ -523,9 +419,14 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
         snprintf(info->fullpath, sizeof(info->fullpath), "%s", fullpath);
         info->size = (uint64_t)st.st_size;
         info->last_used = st.st_mtime;
+#if defined(__APPLE__)
+        info->last_used_nsec = st.st_mtimespec.tv_nsec;
+#else
+        info->last_used_nsec = st.st_mtim.tv_nsec;
+#endif
         info->is_protected = false;
 
-        /* Extract hash from filename (format: <bname>_<hash> or <hash>) */
+        /* extract trailing SHA-1 hash from '<name>_<hash>' filename */
         info->hash[0] = '\0';
         char *underscore = strrchr(ent->d_name, '_');
         if (underscore && strlen(underscore + 1) >= 32) {
@@ -534,14 +435,13 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
             snprintf(info->hash, sizeof(info->hash), "%s", ent->d_name);
         }
 
-        /* Check if protected: newly incoming file */
+        /* protect incoming binary and any binaries used by currently running jobs */
         if (protected_hash && protected_hash[0] != '\0') {
             if (info->hash[0] != '\0' && strcmp(info->hash, protected_hash) == 0) {
                 info->is_protected = true;
             }
         }
 
-        /* Check if protected: currently in-use by running job */
         if (!info->is_protected && in_use_hashes && in_use_count > 0) {
             for (int i = 0; i < in_use_count; i++) {
                 if (in_use_hashes[i] && in_use_hashes[i][0] != '\0' &&
@@ -556,22 +456,25 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
     }
     closedir(d);
 
+    /* repeatedly delete oldest unprotected file until incoming binary fits */
     int evicted_count = 0;
     while (total_size + incoming_bytes > s_cache_limit_bytes) {
-        /* Find oldest unprotected file */
+        /* tiebreak equal seconds using nanosecond mtime so fast back-to-back runs evict in exact order */
         int oldest_idx = -1;
         time_t oldest_time = 0;
+        long oldest_nsec = 0;
 
         for (int i = 0; i < count; i++) {
             if (files[i].is_protected || files[i].size == 0) continue;
-            if (oldest_idx < 0 || files[i].last_used < oldest_time) {
+            if (oldest_idx < 0 || files[i].last_used < oldest_time ||
+                (files[i].last_used == oldest_time && files[i].last_used_nsec < oldest_nsec)) {
                 oldest_idx = i;
                 oldest_time = files[i].last_used;
+                oldest_nsec = files[i].last_used_nsec;
             }
         }
 
         if (oldest_idx < 0) {
-            /* No more files can be evicted */
             break;
         }
 
@@ -580,13 +483,14 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
 
         unlink(files[oldest_idx].fullpath);
         total_size -= files[oldest_idx].size;
-        files[oldest_idx].size = 0; /* marked as evicted */
+        files[oldest_idx].size = 0; /* mark already evicted */
         evicted_count++;
     }
 
     return evicted_count;
 }
 
+/* scan cache folder on connect/reconnect and send MSG_WORKER_CACHE_REPORT to scheduler */
 int worker_cache_send_report(int sock_fd, int worker_id) {
     if (sock_fd < 0) return -1;
 
@@ -597,6 +501,7 @@ int worker_cache_send_report(int sock_fd, int worker_id) {
     WorkerCacheEntry entries[MAX_CACHE_ENTRIES];
     int count = 0;
 
+    /* build inventory of every cached binary (name + SHA-1 + size) */
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
         if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* */
@@ -612,6 +517,7 @@ int worker_cache_send_report(int sock_fd, int worker_id) {
         memset(entry, 0, sizeof(*entry));
         entry->file_size = htonl((uint32_t)st.st_size);
 
+        /* parse '<name>_<hash>' filename, or hash file contents if unsuffixed */
         char name_buf[MAX_PATH_LEN];
         snprintf(name_buf, sizeof(name_buf), "%s", ent->d_name);
         char *underscore = strrchr(name_buf, '_');
@@ -628,6 +534,7 @@ int worker_cache_send_report(int sock_fd, int worker_id) {
     }
     closedir(d);
 
+    /* pack header + entry array and send cache report over TCP */
     size_t total_len = sizeof(WorkerCacheReportPayload) + (size_t)count * sizeof(WorkerCacheEntry);
     char *buf = malloc(total_len);
     if (!buf) return -1;
