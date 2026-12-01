@@ -14,19 +14,19 @@
 #include <endian.h>
 #endif
 
-/* Bounded Queue and Limits */
+/* queue and table capacities */
 #define MAX_JOB_QUEUE               1024
 #define MAX_WORKERS                 256
 #define MAX_CLIENTS                 256
 #define MAX_CRON_TEMPLATES          256
 #define MAX_RETRY_ATTEMPTS          3
 
-/* Discovery & Networking Defaults */
+/* sec 2c: discovery defaults */
 #define DEFAULT_DISCOVERY_PORT      9999
 #define DISCOVERY_RETRY_COUNT       3
 #define DISCOVERY_TIMEOUT_SEC       2
 
-/* Heartbeat & Timing Constants (seconds) */
+/* sec 4b-4c: heartbeat & aging intervals */
 #define HEARTBEAT_INTERVAL_SEC      2
 #define HEARTBEAT_SUSPECTED_TIMEOUT 2
 #define HEARTBEAT_DEAD_TIMEOUT      6
@@ -34,7 +34,7 @@
 #define TELEMETRY_INTERVAL_MS       500
 #define WALLCLOCK_WATCH_INTERVAL_MS 500
 
-/* Buffers and Sizing */
+/* buffer sizes and limits */
 #define SCHEDULER_LOG_BUF_SIZE      (64 * 1024)   /* 64 KB */
 #define DEFAULT_CACHE_SIZE_MB       512
 #define MAX_USERNAME_LEN            32
@@ -42,10 +42,9 @@
 #define MAX_DEPENDENCIES            64
 #define MAX_DIAGNOSIS_LEN           256
 #define SHA1_HEX_LEN                40
-#define SHA256_HEX_LEN              64
 #define MAX_HASH_LEN                65
 
-/* Worker States */
+/* worker lifecycle states */
 typedef enum {
     WORKER_STATE_ALIVE = 0,
     WORKER_STATE_SUSPECTED,
@@ -53,7 +52,7 @@ typedef enum {
     WORKER_STATE_DRAINING
 } WorkerState;
 
-/* Job States */
+/* job lifecycle states */
 typedef enum {
     JOB_STATE_WAITING = 0,
     JOB_STATE_QUEUED,
@@ -65,20 +64,20 @@ typedef enum {
     JOB_STATE_FAILED_PERMANENT
 } JobState;
 
-/* Scheduling Algorithms */
+/* scheduling modes */
 typedef enum {
     SCHED_ALGO_FIFO = 0,
     SCHED_ALGO_PRIORITY
 } SchedAlgo;
 
-/* Live Resource Telemetry */
+/* sec 5d: live per-job resource telemetry */
 typedef struct {
     uint32_t current_ram_mb;
     uint64_t page_faults;
     double cpu_time_sec;
 } JobTelemetry;
 
-/* Worker Information (Tracked by Scheduler) */
+/* worker entry tracked by scheduler */
 typedef struct {
     int id;
     WorkerState state;
@@ -97,7 +96,7 @@ typedef struct {
     int sock_fd;
 } WorkerInfo;
 
-/* Job Information */
+/* job record in scheduler queue */
 typedef struct {
     int id;
     char user[MAX_USERNAME_LEN];
@@ -106,16 +105,16 @@ typedef struct {
     int cores_req;
     int ram_req_mb;
     int time_limit_sec;
-    int prio;                   /* 1 (highest) to 3 (lowest) */
-    int effective_prio;         /* Aged priority: min 1 */
+    int prio;                   /* 1 highest, 3 lowest */
+    int effective_prio;         /* aged priority, min 1 */
     int gpu_req;
     bool is_preemptible;
-    int group_id;               /* 0 if not set */
+    int group_id;               /* 0 if unset */
     int depends_on[MAX_DEPENDENCIES];
     int num_dependencies;
     JobState state;
     int assigned_worker_id;
-    int attempts;               /* max 3 before FAILED_PERMANENT */
+    int attempts;               /* max 3 retries before FAILED_PERMANENT */
     time_t submit_time;
     time_t queued_time;
     time_t start_time;
@@ -133,12 +132,12 @@ typedef struct {
     time_t latest_checkpoint_time;
     bool is_cron_spawned;
     int cron_template_id;
-    bool held_by_preemption;    /* Hold until P1 job starts */
-    int preempted_by_p1_job_id; /* ID of P1 job that caused preemption */
-    int migrated_from_worker_id; /* Worker ID migrated from (for worker exclusion) */
+    bool held_by_preemption;    /* hold until triggering P1 job starts */
+    int preempted_by_p1_job_id; /* P1 job holding this preempted victim */
+    int migrated_from_worker_id; /* exclude old worker on re-dispatch if another qualifies */
 } JobInfo;
 
-/* Recurring (Cron) Template */
+/* sec 12: recurring cron template */
 typedef struct {
     int template_id;
     int interval_sec;
@@ -156,7 +155,7 @@ typedef struct {
     time_t next_run;
 } CronTemplate;
 
-/* Helper conversion functions */
+/* state enum to display string helpers */
 static inline const char *worker_state_str(WorkerState s) {
     switch (s) {
         case WORKER_STATE_ALIVE: return "ALIVE";
@@ -181,4 +180,4 @@ static inline const char *job_state_str(JobState s) {
     }
 }
 
-#endif /* OSN_COMMON_H */
+#endif

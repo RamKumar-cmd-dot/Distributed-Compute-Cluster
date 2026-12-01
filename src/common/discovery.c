@@ -20,15 +20,14 @@ static volatile bool responder_running = false;
 static int responder_tcp_port = 0;
 static char responder_advertised_ip[64] = {0};
 
-/*
- * Section 2C: Scheduler Discovery (UDP) client implementation
- */
+/* sec 2c: UDP broadcast discovery helper for clients, falling back to static IP:port if given */
 int client_discover_scheduler(int discovery_port,
                               const char *fallback_ip,
                               int fallback_port,
                               char *out_ip,
                               int *out_port,
                               const char *sender_type) {
+    /* open UDP socket configured for broadcast transmits */
     int fd = create_udp_broadcast_socket();
     if (fd < 0) {
         if (fallback_ip && fallback_ip[0] != '\0' && fallback_port > 0) {
@@ -39,21 +38,21 @@ int client_discover_scheduler(int discovery_port,
         return DISCOVERY_ERROR;
     }
 
-    /* Destination broadcast address (255.255.255.255) */
+    /* LAN broadcast target (255.255.255.255) */
     struct sockaddr_in bcast_addr;
     memset(&bcast_addr, 0, sizeof(bcast_addr));
     bcast_addr.sin_family = AF_INET;
     bcast_addr.sin_port = htons(discovery_port);
     bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
 
-    /* Destination loopback address (127.0.0.1) for local machine discovery */
+    /* loopback target so single-machine runs still work if subnet broadcast is filtered */
     struct sockaddr_in loop_addr;
     memset(&loop_addr, 0, sizeof(loop_addr));
     loop_addr.sin_family = AF_INET;
     loop_addr.sin_port = htons(discovery_port);
     inet_pton(AF_INET, "127.0.0.1", &loop_addr.sin_addr);
 
-    /* Prepare request packet */
+    /* build packed MSG_DISCOVERY_REQ datagram */
     struct {
         MsgHeader hdr;
         DiscoveryReqPayload pay;
@@ -67,9 +66,8 @@ int client_discover_scheduler(int discovery_port,
     memset(&req_pkt.pay, 0, sizeof(req_pkt.pay));
     strncpy(req_pkt.pay.sender_type, sender_type ? sender_type : "client", sizeof(req_pkt.pay.sender_type) - 1);
 
-    /* Retry up to 3 times, each waiting up to 2 seconds */
+    /* probe up to DISCOVERY_RETRY_COUNT times (2s poll wait per attempt) */
     for (int attempt = 1; attempt <= DISCOVERY_RETRY_COUNT; attempt++) {
-        /* Send to both broadcast and loopback */
         sendto(fd, &req_pkt, sizeof(req_pkt), 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
         sendto(fd, &req_pkt, sizeof(req_pkt), 0, (struct sockaddr *)&loop_addr, sizeof(loop_addr));
 
@@ -93,6 +91,7 @@ int client_discover_scheduler(int discovery_port,
                     DiscoveryRespPayload *rpay = (DiscoveryRespPayload *)(resp_buf + sizeof(MsgHeader));
                     int port = ntohl((uint32_t)rpay->tcp_port);
 
+                    /* use explicit advertised IP if provided, otherwise extract packet sender IP */
                     char ip_str[64] = {0};
                     if (rpay->scheduler_ip[0] != '\0' && strcmp(rpay->scheduler_ip, "0.0.0.0") != 0) {
                         snprintf(ip_str, sizeof(ip_str), "%s", rpay->scheduler_ip);
@@ -113,7 +112,7 @@ int client_discover_scheduler(int discovery_port,
 
     close(fd);
 
-    /* Fallback if discovery failed */
+    /* fall back to static CLI IP:port only after all broadcast retries time out */
     if (fallback_ip && fallback_ip[0] != '\0' && fallback_port > 0) {
         snprintf(out_ip, 64, "%s", fallback_ip);
         *out_port = fallback_port;
@@ -123,14 +122,13 @@ int client_discover_scheduler(int discovery_port,
     return DISCOVERY_ERROR;
 }
 
-/*
- * Discovery responder background thread function
- */
+/* sec 1b: scheduler background responder thread replying to incoming UDP discovery probes */
 static void *discovery_responder_loop(void *arg) {
     (void)arg;
     char buf[sizeof(MsgHeader) + sizeof(DiscoveryReqPayload) + 64];
 
     while (responder_running) {
+        /* poll with 500ms timeout so responder_running=false exits promptly on shutdown */
         struct pollfd pfd;
         pfd.fd = responder_udp_fd;
         pfd.events = POLLIN;
@@ -147,12 +145,13 @@ static void *discovery_responder_loop(void *arg) {
             continue;
         }
 
+        /* ignore non-protocol noise datagrams */
         MsgHeader *hdr = (MsgHeader *)buf;
         if (ntohl(hdr->magic) != PROTO_MAGIC || ntohs(hdr->msg_type) != MSG_DISCOVERY_REQ) {
             continue;
         }
 
-        /* Build response packet */
+        /* reply directly to requester with scheduler's TCP port (and advertised IP if configured) */
         struct {
             MsgHeader hdr;
             DiscoveryRespPayload pay;
@@ -177,6 +176,7 @@ static void *discovery_responder_loop(void *arg) {
     return NULL;
 }
 
+/* bind UDP discovery port and spawn scheduler responder thread */
 int start_discovery_responder(int discovery_port, int tcp_port, const char *advertised_ip) {
     if (responder_running) {
         return 0;
@@ -205,6 +205,7 @@ int start_discovery_responder(int discovery_port, int tcp_port, const char *adve
     return 0;
 }
 
+/* signal responder thread to exit, join it, and close UDP socket */
 void stop_discovery_responder(void) {
     if (!responder_running) {
         return;

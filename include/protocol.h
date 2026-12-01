@@ -6,7 +6,7 @@
 
 #define PROTO_MAGIC 0x4F534E31  /* ASCII "OSN1" */
 
-/* Protocol Status Codes */
+/* wire protocol status codes */
 typedef enum {
     STATUS_OK = 0,
     STATUS_ERR_QUEUE_FULL = 1,
@@ -17,13 +17,13 @@ typedef enum {
     STATUS_ERR_GENERIC = 6
 } StatusCode;
 
-/* Wire Message Types */
+/* wire message types */
 typedef enum {
-    /* Discovery (UDP) */
+    /* UDP discovery */
     MSG_DISCOVERY_REQ = 100,
     MSG_DISCOVERY_RESP,
 
-    /* Client <-> Scheduler (TCP) */
+    /* client <-> scheduler */
     MSG_CLIENT_LOGIN_REQ = 200,
     MSG_CLIENT_LOGIN_RESP,
     MSG_JOB_SUBMIT_REQ,
@@ -45,7 +45,7 @@ typedef enum {
     MSG_CRON_CANCEL_RESP,
     MSG_EVENT_PUSH,
 
-    /* Worker <-> Scheduler (TCP) */
+    /* worker <-> scheduler */
     MSG_WORKER_REGISTER_REQ = 300,
     MSG_WORKER_REGISTER_RESP,
     MSG_WORKER_HEARTBEAT,
@@ -60,17 +60,15 @@ typedef enum {
     MSG_WORKER_CHECKPOINT_DATA
 } MsgType;
 
-/* Wire Header (12 bytes) */
+/* 12-byte wire frame header */
 typedef struct {
     uint32_t magic;         /* PROTO_MAGIC */
     uint16_t msg_type;      /* MsgType */
     uint16_t status;        /* StatusCode */
-    uint32_t payload_len;   /* bytes following header */
+    uint32_t payload_len;   /* payload bytes following header */
 } __attribute__((packed)) MsgHeader;
 
-/* Payload Structs */
-
-/* Discovery */
+/* discovery */
 typedef struct {
     char sender_type[16];   /* "worker" or "client" */
 } __attribute__((packed)) DiscoveryReqPayload;
@@ -80,7 +78,7 @@ typedef struct {
     int tcp_port;
 } __attribute__((packed)) DiscoveryRespPayload;
 
-/* Client Login */
+/* client login */
 typedef struct {
     char username[MAX_USERNAME_LEN];
 } __attribute__((packed)) LoginReqPayload;
@@ -89,7 +87,7 @@ typedef struct {
     char message[128];
 } __attribute__((packed)) LoginRespPayload;
 
-/* Worker Registration */
+/* worker registration */
 typedef struct {
     int cores;
     int ram_mb;
@@ -100,12 +98,12 @@ typedef struct {
     int worker_id;
 } __attribute__((packed)) WorkerRegisterRespPayload;
 
-/* Worker Heartbeat */
+/* worker heartbeat + per-job telemetry */
 typedef struct {
     int worker_id;
     int cpu_load;               /* 0 - 100% */
     int running_jobs_count;
-    /* Followed immediately by running_jobs_count * JobTelemetryItem */
+    /* followed by running_jobs_count * JobTelemetryItem */
 } __attribute__((packed)) WorkerHeartbeatPayload;
 
 typedef struct {
@@ -113,7 +111,7 @@ typedef struct {
     JobTelemetry telemetry;
 } __attribute__((packed)) JobTelemetryItem;
 
-/* Job Submission */
+/* job submission */
 typedef struct {
     char user[MAX_USERNAME_LEN];
     char binary_path[MAX_PATH_LEN];
@@ -127,26 +125,20 @@ typedef struct {
     int group_id;
     int num_dependencies;
     int depends_on[MAX_DEPENDENCIES];
-    int cron_interval_sec;      /* 0 if normal job */
+    int cron_interval_sec;      /* 0 for regular one-shot job */
 } __attribute__((packed)) JobSubmitReqPayload;
 
 typedef struct {
-    int job_id;                 /* or template_id for cron */
+    int job_id;                 /* or template_id when cron */
     bool is_cron;
     bool is_waiting;
     char message[128];
 } __attribute__((packed)) JobSubmitRespPayload;
 
-/* Job Status Query */
+/* job status query */
 typedef struct {
     int job_id;
 } __attribute__((packed)) JobStatusReqPayload;
-
-/* Log Retrieval & Streaming (Section 6) */
-typedef struct {
-    int job_id;
-    bool follow;                /* false for static snapshot, true for -f */
-} __attribute__((packed)) LogsReqPayload;
 
 typedef struct {
     int job_id;
@@ -171,35 +163,35 @@ typedef struct {
     uint32_t latest_checkpoint_age_sec;
 } __attribute__((packed)) JobStatusRespPayload;
 
-/* Job Dispatch (Scheduler -> Worker) */
+/* job dispatch (scheduler -> worker) */
 typedef struct {
     int job_id;
     char binary_name[MAX_PATH_LEN];
     char binary_hash[MAX_HASH_LEN];
-    bool is_cached;             /* true if worker already has cached binary */
-    bool is_path_command;       /* true if bare PATH command (no transfer) */
+    bool is_cached;             /* worker already has this SHA-1 */
+    bool is_path_command;       /* bare PATH binary, skip file transfer */
     int cores;
     int ram_mb;
     int time_sec;
     bool has_checkpoint;
-    uint32_t binary_file_size;   /* bytes of binary payload following struct */
-    uint32_t checkpoint_size;    /* bytes of checkpoint payload following binary */
+    uint32_t binary_file_size;  /* binary bytes following struct */
+    uint32_t checkpoint_size;   /* checkpoint bytes following binary */
 } __attribute__((packed)) JobDispatchPayload;
 
-/* Output Streaming Chunk (Worker -> Sched -> Client) */
+/* output chunk (worker -> scheduler -> client) */
 typedef struct {
     int job_id;
     uint32_t chunk_len;
-    /* followed by chunk_len bytes of log text */
+    /* followed by chunk_len bytes */
 } __attribute__((packed)) JobOutputPayload;
 
-/* Logs Request (Client -> Scheduler) */
+/* sec 6: logs request */
 typedef struct {
     int job_id;
     bool follow;
 } __attribute__((packed)) JobLogsReqPayload;
 
-/* Job Status Update (Worker -> Scheduler) */
+/* final job completion / failure report */
 typedef struct {
     int job_id;
     JobState state;
@@ -209,13 +201,13 @@ typedef struct {
     char diagnosis[MAX_DIAGNOSIS_LEN];
 } __attribute__((packed)) JobStatusUpdatePayload;
 
-/* Event Push (Scheduler -> Client) */
+/* async event push */
 typedef struct {
     int job_id;
     char event_text[256];
 } __attribute__((packed)) EventPushPayload;
 
-/* Job Cancellation (Client -> Scheduler) */
+/* cancel command */
 typedef struct {
     int job_id;
     char username[MAX_USERNAME_LEN];
@@ -226,17 +218,17 @@ typedef struct {
     char message[128];
 } __attribute__((packed)) JobCancelRespPayload;
 
-/* Worker Job Kill (Scheduler -> Worker) */
+/* kill victim/cancelled job on worker */
 typedef struct {
     int job_id;
 } __attribute__((packed)) JobKillPayload;
 
-/* Worker Job Migrate (Scheduler -> Worker) */
+/* trigger SIGTERM->SIGKILL migration on worker */
 typedef struct {
     int job_id;
 } __attribute__((packed)) JobMigrateCmdPayload;
 
-/* Job Migration (Client -> Scheduler) */
+/* sec 14: client migrate command */
 typedef struct {
     int job_id;
     char username[MAX_USERNAME_LEN];
@@ -249,7 +241,7 @@ typedef struct {
     char message[128];
 } __attribute__((packed)) JobMigrateRespPayload;
 
-/* Worker Cache Miss (Worker -> Scheduler) */
+/* worker cache miss notification */
 typedef struct {
     int worker_id;
     int job_id;
@@ -257,7 +249,7 @@ typedef struct {
     char binary_hash[MAX_HASH_LEN];
 } __attribute__((packed)) WorkerCacheMissPayload;
 
-/* Worker Cache Report (Worker -> Scheduler) */
+/* worker cache inventory report */
 typedef struct {
     int worker_id;
     int cached_count;
@@ -270,16 +262,16 @@ typedef struct {
     uint32_t file_size;
 } __attribute__((packed)) WorkerCacheEntry;
 
-/* Worker Checkpoint Data (Worker <-> Scheduler) */
+/* checkpoint transfer */
 typedef struct {
     int worker_id;
     int job_id;
     int checkpoint_num;
     uint32_t checkpoint_size;
-    /* followed by checkpoint_size bytes of checkpoint data */
+    /* followed by checkpoint_size bytes */
 } __attribute__((packed)) WorkerCheckpointDataPayload;
 
-/* Node info item for cluster status */
+/* node status row */
 typedef struct {
     int id;
     WorkerState state;
@@ -292,7 +284,7 @@ typedef struct {
     int running_jobs;
 } __attribute__((packed)) NodeStatusItem;
 
-/* Cron Templates Listing (Client <-> Scheduler) */
+/* sec 12: cron list & cancel */
 typedef struct {
     char username[MAX_USERNAME_LEN];
 } __attribute__((packed)) CronListReqPayload;
@@ -311,7 +303,6 @@ typedef struct {
     /* followed by count * CronListItem */
 } __attribute__((packed)) CronListRespPayload;
 
-/* Cron Cancellation (Client <-> Scheduler) */
 typedef struct {
     int template_id;
     char username[MAX_USERNAME_LEN];
@@ -322,4 +313,4 @@ typedef struct {
     char message[128];
 } __attribute__((packed)) CronCancelRespPayload;
 
-#endif /* OSN_PROTOCOL_H */
+#endif

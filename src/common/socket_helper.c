@@ -15,6 +15,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+/* loop send() until all len bytes are written, retrying on EINTR and avoiding SIGPIPE */
 int send_all(int fd, const void *buf, size_t len) {
     const char *ptr = (const char *)buf;
     size_t total_sent = 0;
@@ -31,6 +32,7 @@ int send_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+/* loop recv() until exact len bytes arrive (returns 0 on clean EOF, -1 on error) */
 int recv_all(int fd, void *buf, size_t len) {
     char *ptr = (char *)buf;
     size_t total_recvd = 0;
@@ -47,6 +49,7 @@ int recv_all(int fd, void *buf, size_t len) {
     return (int)total_recvd;
 }
 
+/* serialize big-endian MsgHeader + optional payload onto TCP stream */
 int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, uint32_t payload_len) {
     MsgHeader hdr;
     hdr.magic = htonl(PROTO_MAGIC);
@@ -58,6 +61,7 @@ int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, ui
         return send_all(fd, &hdr, sizeof(hdr));
     }
 
+    /* coalesce small frames into a single send() to cut syscall overhead */
     if (sizeof(hdr) + payload_len <= 65536) {
         char buf[sizeof(hdr) + payload_len];
         memcpy(buf, &hdr, sizeof(hdr));
@@ -71,20 +75,22 @@ int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, ui
     return send_all(fd, payload, payload_len);
 }
 
+/* read one MsgHeader frame and allocate null-terminated payload buffer if payload_out is non-NULL */
 int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
     MsgHeader hdr;
     int res = recv_all(fd, &hdr, sizeof(hdr));
     if (res <= 0) {
-        return res; /* 0 for closed socket, -1 for error */
+        return res; /* 0 = clean disconnect, -1 = socket error */
     }
 
+    /* convert header fields back to host byte order and verify PROTO_MAGIC */
     hdr.magic = ntohl(hdr.magic);
     hdr.msg_type = ntohs(hdr.msg_type);
     hdr.status = ntohs(hdr.status);
     hdr.payload_len = ntohl(hdr.payload_len);
 
     if (hdr.magic != PROTO_MAGIC) {
-        return -1; /* invalid protocol magic */
+        return -1;
     }
 
     if (hdr_out) {
@@ -102,11 +108,12 @@ int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
                 free(buf);
                 return -1;
             }
+            /* null-terminate trailing byte so string payloads are always safe */
             ((char *)buf)[hdr.payload_len] = '\0';
             *payload_out = buf;
         }
     } else if (hdr.payload_len > 0) {
-        /* Discard payload if caller doesn't want it */
+        /* drain unwanted payload so subsequent frames stay aligned on MsgHeader boundary */
         char scratch[512];
         uint32_t remaining = hdr.payload_len;
         while (remaining > 0) {
@@ -118,9 +125,10 @@ int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
         }
     }
 
-    return 1; /* Success */
+    return 1;
 }
 
+/* bind and listen on INADDR_ANY:port with SO_REUSEADDR / SO_REUSEPORT */
 int create_tcp_listener(int port, int backlog) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -152,6 +160,7 @@ int create_tcp_listener(int port, int backlog) {
     return fd;
 }
 
+/* open a blocking TCP client connection to ip:port */
 int connect_tcp(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -175,6 +184,7 @@ int connect_tcp(const char *ip, int port) {
     return fd;
 }
 
+/* apply SO_RCVTIMEO and SO_SNDTIMEO timeouts in seconds on a socket */
 int set_socket_timeout(int fd, int timeout_sec) {
     struct timeval tv;
     tv.tv_sec = timeout_sec;
@@ -188,6 +198,7 @@ int set_socket_timeout(int fd, int timeout_sec) {
     return 0;
 }
 
+/* toggle O_NONBLOCK flag on an existing socket descriptor */
 int set_socket_nonblocking(int fd, bool nonblock) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -195,6 +206,7 @@ int set_socket_nonblocking(int fd, bool nonblock) {
     return fcntl(fd, F_SETFL, flags);
 }
 
+/* open a UDP socket enabled for SO_BROADCAST discovery probes */
 int create_udp_broadcast_socket(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
@@ -207,6 +219,7 @@ int create_udp_broadcast_socket(void) {
     return fd;
 }
 
+/* bind a UDP socket on INADDR_ANY:port for listening to broadcast discovery probes */
 int create_udp_listener(int port) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
