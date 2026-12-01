@@ -87,3 +87,16 @@ Example:
 - `crons` — list active/cancelled recurring cron templates
 - `cancel-cron <template_id>` — stop future cron injections
 - `exit` / `quit` — exit the client
+
+## Design Choices
+
+Where the specification left implementation details open, we chose the following:
+
+- **Wire protocol:** Custom 12-byte big-endian `MsgHeader` (`0x4F534E31` magic `"OSN1"`, `msg_type`, `status`, `payload_len`) followed by packed structs over plain TCP sockets (and UDP for discovery), with host-order fallback guards. Group dependencies (`g<id>`) are encoded as negative integers inside `depends_on[]` and expanded at submit time.
+- **Duplicate client usernames:** Client sessions are keyed by socket descriptor (`sock_fd`) instead of username. Multiple clients logged in with the same name stay connected independently, jobs store the submitter's username, and job `[Event]` notices are pushed to all active sessions sharing that username.
+- **Client event loop & reconnect:** The client multiplexes `stdin` and the scheduler socket using `poll()` (no separate reader thread), prints incoming `[Event]` frames even while waiting on RPC replies, accepts both `logs <id> -f` and `logs -f <id>`, and automatically runs discovery + silent re-login if the scheduler connection drops.
+- **Scheduler concurrency:** Thread-per-connection (`pthread` per accepted peer) paired with a dedicated scheduling engine thread, synchronized via separate `workers_lock`, `clients_lock`, `queue_lock`, and `logs_lock` mutexes so `status` and `nodes` reads never wait behind scheduling passes.
+- **Heartbeat & disconnect detection mechanics:** Workers push `MSG_WORKER_HEARTBEAT` every 2s while a 1s scheduler tick checks timestamps for missed-heartbeat transitions (`SUSPECTED` / `DEAD`), and TCP `recv_msg` EOF immediately marks an unexpected disconnect `DEAD` (ignoring stale completion messages from preempted or migrated workers).
+- **CPU load, tiebreaking & migration fallback:** Host CPU load uses 1-minute `getloadavg()` divided by online cores (`0–100%`). Ties after idle status, cache match, CPU load, and running jobs break by lowest worker ID; ties within the same submit second keep arrival order; and migrated jobs fall back to their origin worker on a second preemption pass only if no other worker fits.
+- **Worker sandbox account & internal caps:** All jobs share the unprivileged `nobody` user with `RLIMIT_NPROC = 64`. Internal static table limits are `256` workers, `256` clients, `256` cron templates, and `64` dependencies per job.
+- **Executable hashing, LRU & checkpoints:** Binaries use 40-char `SHA-1` hashes stored as `<basename>_<sha1>` and are embedded directly after `JobDispatchPayload` inside `MSG_WORKER_JOB_DISPATCH` on misses (no separate file-transfer connection). LRU eviction uses nanosecond `utimensat(UTIME_NOW)` / `st_mtim` timestamps, and the checkpoint watcher polls every 200ms while parsing sequence numbers from `<val> <seq>` or `<seq>` state text (auto-incrementing otherwise).
