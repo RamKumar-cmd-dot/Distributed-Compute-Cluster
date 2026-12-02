@@ -19,6 +19,7 @@
 static char s_cache_dir[MAX_PATH_LEN] = "cache";
 static bool s_initialized = false;
 static unsigned int s_tmp_counter = 0;
+static char s_log_tag[32] = "WORKER"; /* gains the worker id after registration */
 static uint64_t s_cache_limit_bytes = (uint64_t)DEFAULT_CACHE_SIZE_MB * 1024ULL * 1024ULL;
 
 /* compute SHA-1 hex digest of an in-memory binary buffer */
@@ -64,9 +65,8 @@ int worker_cache_init(const char *override_dir) {
         }
     }
 
-    if (geteuid() == 0) {
-        chmod(s_cache_dir, 0777);
-    }
+    /* only the worker writes here: jobs must never be able to replace cached programs */
+    chmod(s_cache_dir, 0755);
 
     s_initialized = true;
     return 0;
@@ -120,6 +120,7 @@ int worker_cache_store(const char *binary_name, const char *binary_hash,
 
     /* write into hidden temp file first so partial writes never look like valid cache hits */
     const char *cdir = worker_cache_get_dir();
+    mkdir(cdir, 0755); /* the folder may have been deleted while we were running */
     char tmp_path[MAX_PATH_LEN * 2];
     snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp_bin_%d_%u_%ld",
              cdir, (int)getpid(), ++s_tmp_counter, (long)time(NULL));
@@ -391,6 +392,25 @@ typedef struct {
 int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
                            const char **in_use_hashes, int in_use_count) {
     uint64_t total_size = worker_cache_get_total_size();
+
+    /* a program being replaced by itself adds no new bytes */
+    if (protected_hash && protected_hash[0] != '\0') {
+        DIR *scan = opendir(worker_cache_get_dir());
+        struct dirent *e;
+        while (scan && (e = readdir(scan)) != NULL) {
+            char *u = strrchr(e->d_name, '_');
+            if (e->d_name[0] == '.' || !u || strcmp(u + 1, protected_hash) != 0) continue;
+            char existing[MAX_PATH_LEN * 2];
+            snprintf(existing, sizeof(existing), "%s/%s", worker_cache_get_dir(), e->d_name);
+            struct stat est;
+            if (stat(existing, &est) == 0) {
+                uint64_t have = (uint64_t)est.st_size;
+                incoming_bytes = incoming_bytes > have ? incoming_bytes - have : 0;
+            }
+        }
+        if (scan) closedir(scan);
+    }
+
     if (total_size + incoming_bytes <= s_cache_limit_bytes) {
         return 0; /* already fits inside cache budget */
     }
@@ -430,9 +450,9 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
         info->hash[0] = '\0';
         char *underscore = strrchr(ent->d_name, '_');
         if (underscore && strlen(underscore + 1) >= 32) {
-            snprintf(info->hash, sizeof(info->hash), "%s", underscore + 1);
+            snprintf(info->hash, sizeof(info->hash), "%.*s", MAX_HASH_LEN - 1, underscore + 1);
         } else if (strlen(ent->d_name) >= 32) {
-            snprintf(info->hash, sizeof(info->hash), "%s", ent->d_name);
+            snprintf(info->hash, sizeof(info->hash), "%.*s", MAX_HASH_LEN - 1, ent->d_name);
         }
 
         /* protect incoming binary and any binaries used by currently running jobs */
@@ -478,7 +498,7 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
             break;
         }
 
-        log_line("WORKER", "Cache eviction: evicted %s (hash: %s, size: %lu bytes)",
+        log_line(s_log_tag, "Cache eviction: evicted %s (hash: %s, size: %lu bytes)",
                  files[oldest_idx].filename, files[oldest_idx].hash, (unsigned long)files[oldest_idx].size);
 
         unlink(files[oldest_idx].fullpath);
@@ -490,24 +510,19 @@ int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
     return evicted_count;
 }
 
-/* scan cache folder on connect/reconnect and send MSG_WORKER_CACHE_REPORT to scheduler */
-int worker_cache_send_report(int sock_fd, int worker_id) {
-    if (sock_fd < 0) return -1;
-
-    const char *cdir = worker_cache_get_dir();
-    DIR *d = opendir(cdir);
-    if (!d) return -1;
-
+/* sec 13: build the cache inventory payload (heap), an unreadable folder counts as empty */
+char *worker_cache_build_report(int worker_id, size_t *len_out) {
     WorkerCacheEntry entries[MAX_CACHE_ENTRIES];
     int count = 0;
 
     /* build inventory of every cached binary (name + SHA-1 + size) */
+    DIR *d = opendir(worker_cache_get_dir());
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
+    while (d && (ent = readdir(d)) != NULL && count < MAX_CACHE_ENTRIES) {
         if (ent->d_name[0] == '.') continue; /* skip ., .., and .tmp_* */
 
         char fullpath[MAX_PATH_LEN * 2];
-        snprintf(fullpath, sizeof(fullpath), "%s/%s", cdir, ent->d_name);
+        snprintf(fullpath, sizeof(fullpath), "%s/%s", worker_cache_get_dir(), ent->d_name);
         struct stat st;
         if (stat(fullpath, &st) != 0 || !S_ISREG(st.st_mode)) {
             continue;
@@ -532,12 +547,12 @@ int worker_cache_send_report(int sock_fd, int worker_id) {
 
         count++;
     }
-    closedir(d);
+    if (d) closedir(d);
 
-    /* pack header + entry array and send cache report over TCP */
+    /* pack header + entry array */
     size_t total_len = sizeof(WorkerCacheReportPayload) + (size_t)count * sizeof(WorkerCacheEntry);
     char *buf = malloc(total_len);
-    if (!buf) return -1;
+    if (!buf) return NULL;
 
     WorkerCacheReportPayload *rp = (WorkerCacheReportPayload *)buf;
     rp->worker_id = htonl(worker_id);
@@ -546,14 +561,25 @@ int worker_cache_send_report(int sock_fd, int worker_id) {
     if (count > 0) {
         memcpy(buf + sizeof(WorkerCacheReportPayload), entries, (size_t)count * sizeof(WorkerCacheEntry));
     }
+    *len_out = total_len;
+    return buf;
+}
+
+/* send MSG_WORKER_CACHE_REPORT after connecting and after evictions */
+int worker_cache_send_report(int sock_fd, int worker_id) {
+    if (sock_fd < 0) return -1;
+    snprintf(s_log_tag, sizeof(s_log_tag), "WORKER %d", worker_id);
+
+    size_t total_len = 0;
+    char *buf = worker_cache_build_report(worker_id, &total_len);
+    if (!buf) return -1;
 
     int res = send_msg(sock_fd, MSG_WORKER_CACHE_REPORT, STATUS_OK, buf, (uint32_t)total_len);
     free(buf);
 
     if (res == 0) {
-        char tag[32];
-        snprintf(tag, sizeof(tag), "WORKER %d", worker_id);
-        log_line(tag, "Reported %d cached binaries to scheduler.", count);
+        int count = (int)((total_len - sizeof(WorkerCacheReportPayload)) / sizeof(WorkerCacheEntry));
+        log_line(s_log_tag, "Reported %d cached binaries to scheduler.", count);
     }
     return res;
 }

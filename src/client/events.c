@@ -60,6 +60,24 @@ int client_wait_for_response(int sock_fd, uint16_t expected_type, MsgHeader *hdr
     }
 }
 
+/* ctrl+c out of follow mode: unsubscribe and swallow what was already on the way */
+static void stop_following(int sock_fd) {
+    if (send_msg(sock_fd, MSG_LOGS_UNSUB_REQ, STATUS_OK, NULL, 0) < 0) return;
+
+    struct pollfd pfd = { .fd = sock_fd, .events = POLLIN, .revents = 0 };
+    while (poll(&pfd, 1, 2000) > 0) {
+        MsgHeader hdr;
+        void *payload = NULL;
+        if (recv_msg(sock_fd, &hdr, &payload) <= 0) break;
+        if (hdr.msg_type == MSG_EVENT_PUSH && payload != NULL) {
+            printf("%s\n", ((EventPushPayload *)payload)->event_text);
+        }
+        free(payload);
+        if (hdr.msg_type == MSG_LOGS_UNSUB_ACK) break;
+    }
+    fflush(stdout);
+}
+
 /* sec 6: request job logs, optionally staying in live follow (-f) mode until EOF or Ctrl+C */
 void client_handle_logs_cmd(int sock_fd, const char *cmd_line) {
     char copy[256];
@@ -108,14 +126,17 @@ void client_handle_logs_cmd(int sock_fd, const char *cmd_line) {
         return;
     }
 
+    g_got_sigint = 0;
     if (follow) {
         g_in_follow_mode = 1;
     }
+    bool interrupted = false;
 
     /* stream MSG_LOGS_DATA packets (and interleaved events) until EOF or Ctrl+C */
     while (1) {
         if (g_got_sigint) {
             g_got_sigint = 0;
+            interrupted = true;
             break;
         }
 
@@ -128,7 +149,7 @@ void client_handle_logs_cmd(int sock_fd, const char *cmd_line) {
         if (pret < 0) {
             if (errno == EINTR || g_got_sigint) {
                 g_got_sigint = 0;
-                break;
+                interrupted = true;
             }
             break;
         }
@@ -163,6 +184,13 @@ void client_handle_logs_cmd(int sock_fd, const char *cmd_line) {
         if (hdr.status == STATUS_ERR_NOT_FOUND) {
             printf("[Job %d] Logs not found.\n", job_id);
             if (payload) free(payload);
+            /* take the matching EOF too, or the next logs command would read it */
+            if (hdr.msg_type == MSG_LOGS_DATA && poll(&pfd, 1, 1000) > 0) {
+                void *eof = NULL;
+                MsgHeader eof_hdr;
+                recv_msg(sock_fd, &eof_hdr, &eof);
+                free(eof);
+            }
             break;
         }
 
@@ -198,5 +226,6 @@ void client_handle_logs_cmd(int sock_fd, const char *cmd_line) {
         }
     }
 
+    if (interrupted && follow) stop_following(sock_fd);
     g_in_follow_mode = 0;
 }

@@ -44,6 +44,9 @@ int worker_cache_mark_used(const char *binary_name, const char *binary_hash);
 int worker_cache_evict_lru(uint64_t incoming_bytes, const char *protected_hash,
                            const char **in_use_hashes, int in_use_count);
 
+/* scan cache folder into a report payload (caller frees) */
+char *worker_cache_build_report(int worker_id, size_t *len_out);
+
 /* scan cache folder and send inventory to scheduler */
 int worker_cache_send_report(int sock_fd, int worker_id);
 

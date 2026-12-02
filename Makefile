@@ -12,12 +12,13 @@ SCHED_CORE_SRCS = src/scheduler/lifecycle.c src/scheduler/workers.c src/schedule
                   src/scheduler/logs.c src/scheduler/cache_index.c src/scheduler/checkpoints.c \
                   src/scheduler/dependencies.c src/scheduler/preemption.c src/scheduler/cron.c \
                   src/scheduler/queue.c src/scheduler/job_control.c src/scheduler/schedule.c \
-                  src/scheduler/worker_session.c src/scheduler/client_session.c src/scheduler/server.c
+                  src/scheduler/worker_session.c src/scheduler/client_session.c src/scheduler/server.c \
+                  src/scheduler/conn.c src/scheduler/binaries.c
 SCHED_CORE_OBJS = $(SCHED_CORE_SRCS:.c=.o)
 SCHEDULER_SRCS = src/scheduler/main.c $(SCHED_CORE_SRCS)
 SCHEDULER_OBJS = $(SCHEDULER_SRCS:.c=.o)
 
-WORKER_SRCS = src/worker/main.c src/worker/discovery.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/job_output.c src/worker/checkpoint.c src/worker/telemetry.c src/worker/cache.c
+WORKER_SRCS = src/worker/main.c src/worker/clamping.c src/worker/sandbox.c src/worker/job_runner.c src/worker/job_output.c src/worker/checkpoint.c src/worker/telemetry.c src/worker/cache.c
 WORKER_OBJS = $(WORKER_SRCS:.c=.o)
 
 ALL_TARGETS = scheduler worker client
@@ -25,6 +26,9 @@ ALL_TARGETS = scheduler worker client
 .PHONY: all clean
 
 all: $(ALL_TARGETS)
+
+# rebuild everything when a header changes, struct layouts are shared between files
+$(COMMON_OBJS) $(WORKER_OBJS) $(SCHEDULER_OBJS) $(CLIENT_OBJS): $(wildcard include/*.h src/*/*.h)
 
 src/common/%.o: src/common/%.c
 	$(CC) $(CFLAGS) -c $< -o $@

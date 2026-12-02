@@ -10,10 +10,18 @@
 #include <time.h>
 
 static inline uint64_t worker_get_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    return osn_now_ms();
 }
+
+/* nanosecond part of a file's mtime, the field is named differently on macOS */
+#if defined(__APPLE__)
+#define OSN_MTIME_NSEC(st) ((st).st_mtimespec.tv_nsec)
+#else
+#define OSN_MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
+#endif
+
+/* /tmp/osn_job_<id> */
+#define OSN_JOB_DIR_FMT "/tmp/osn_job_%d"
 
 #define MAX_ACTIVE_WORKER_JOBS 64
 
@@ -26,11 +34,13 @@ typedef struct {
     int cores;
     int ram_mb;
     int time_limit_sec;
-    time_t start_time;
+    uint64_t start_ms;         /* monotonic start, for the wall-clock deadline */
     bool is_running;
     bool killed_by_watchdog;
     bool killed_by_memory;
     bool cancelled;            /* marked when killed via cancel */
+    bool migrating;            /* SIGTERM sent, waiting for exit */
+    uint64_t kill_deadline_ms; /* SIGKILL follows if still alive */
     off_t log_offset;          /* bytes already sent from output.log */
     uint64_t last_tail_ms;
     JobTelemetry last_telemetry;
@@ -45,6 +55,8 @@ typedef struct {
 typedef struct {
     ActiveJob jobs[MAX_ACTIVE_WORKER_JOBS];
     int count;
+    int prepared_job_id;       /* sandbox already holds this job's restored checkpoint */
+    int prepared_cp_num;
 } JobManager;
 
 void job_manager_init(JobManager *jm);
@@ -61,6 +73,9 @@ void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);
 int job_manager_active_count(JobManager *jm);
 void claim_job_directory(int job_id);
+void job_manager_send_stopped(WorkerContext *ctx, int job_id, uint32_t peak_ram_mb);
+/* open a file inside a job sandbox without following any symlink the job planted */
+int open_job_file(int job_id, const char *subdir, const char *name);
 int cleanup_job_directory(int job_id);
 
 #endif

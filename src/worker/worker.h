@@ -19,15 +19,13 @@ typedef struct {
     int sock_fd;
     bool registered;
     bool draining;              /* set on 'drain' or SIGINT */
+    bool drain_acked;           /* scheduler confirmed no further dispatches */
     bool running;
 } WorkerContext;
 
 /* sec 2b: clamp advertised cores/RAM to real physical hardware */
 void clamp_resources(int *cores, int *ram_mb);
 void get_system_limits(int *max_cores, int *max_ram_mb);
-
-/* sec 2c: UDP discovery lookup */
-int discover_scheduler(int discovery_port, char *out_sched_ip, size_t ip_len, int *out_sched_port);
 
 int worker_connect_and_register(WorkerContext *ctx);
 

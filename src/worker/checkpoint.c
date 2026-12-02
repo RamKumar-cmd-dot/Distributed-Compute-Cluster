@@ -8,7 +8,6 @@
 #include <unistd.h>
 #include <signal.h>
 #include <fcntl.h>
-#include <sys/wait.h>
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <pwd.h>
@@ -24,33 +23,27 @@ void job_manager_check_checkpoint_for_job(ActiveJob *aj, WorkerContext *ctx, boo
     }
     aj->last_cp_check_ms = now_ms;
 
-    char state_path[1024];
-    snprintf(state_path, sizeof(state_path), "/tmp/osn_job_%d/checkpoint/state", aj->job_id);
+    int fd = open_job_file(aj->job_id, "checkpoint", "state");
+    if (fd < 0) return;
 
     struct stat st;
-    if (stat(state_path, &st) != 0) {
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > MAX_CHECKPOINT_BYTES) {
+        close(fd);
         return;
     }
 
     /* check nanosecond mtime and size so rapid back-to-back writes still trigger upload */
-    bool modified = false;
-    if (st.st_mtime != aj->last_cp_mtime ||
-        st.st_mtim.tv_nsec != aj->last_cp_mtime_nsec ||
-        st.st_size != aj->last_cp_size) {
-        modified = true;
-    }
-
-    if (!modified) {
+    if (st.st_mtime == aj->last_cp_mtime &&
+        OSN_MTIME_NSEC(st) == aj->last_cp_mtime_nsec &&
+        st.st_size == aj->last_cp_size) {
+        close(fd);
         return;
     }
 
     /* record new stat baseline before reading file */
     aj->last_cp_mtime = st.st_mtime;
-    aj->last_cp_mtime_nsec = st.st_mtim.tv_nsec;
+    aj->last_cp_mtime_nsec = OSN_MTIME_NSEC(st);
     aj->last_cp_size = st.st_size;
-
-    int fd = open(state_path, O_RDONLY);
-    if (fd < 0) return;
 
     size_t file_sz = (size_t)st.st_size;
     char *data_buf = malloc(file_sz + 1);
@@ -66,19 +59,9 @@ void job_manager_check_checkpoint_for_job(ActiveJob *aj, WorkerContext *ctx, boo
         free(data_buf);
         return;
     }
-    data_buf[n] = '\0';
 
-    /* extract checkpoint sequence number from state text, or increment local counter */
-    int dummy_val = 0, parsed_cp = 0;
-    if (sscanf(data_buf, "%d %d", &dummy_val, &parsed_cp) == 2 && parsed_cp > 0) {
-        aj->latest_checkpoint_num = parsed_cp;
-    } else if (sscanf(data_buf, "%d", &parsed_cp) == 1 && parsed_cp > 0) {
-        aj->latest_checkpoint_num = parsed_cp;
-    } else if (aj->latest_checkpoint_num > 0) {
-        aj->latest_checkpoint_num++;
-    } else {
-        aj->latest_checkpoint_num = 1;
-    }
+    /* checkpoints are numbered 1, 2, 3... across restarts, the content is the job's business */
+    aj->latest_checkpoint_num++;
 
     /* wrap checkpoint metadata + raw bytes and stream to scheduler */
     size_t total_len = sizeof(WorkerCheckpointDataPayload) + (size_t)n;
@@ -140,9 +123,13 @@ int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const
     log_line(tag, "Job %d: Received checkpoint #%d (%u bytes) from scheduler",
              job_id, cp_num, cp_sz);
 
-    /* sec 14: claim sandbox before setup so old worker's late cleanup cannot erase restored checkpoint */
+    /* sec 14: fresh sandbox first, then the restored state; the following dispatch keeps it */
     claim_job_directory(job_id);
     setup_job_checkpoint_dir(job_id);
+    if (jm) {
+        jm->prepared_job_id = job_id;
+        jm->prepared_cp_num = cp_num;
+    }
 
     char cp_dir[512];
     snprintf(cp_dir, sizeof(cp_dir), "/tmp/osn_job_%d/checkpoint", job_id);
@@ -178,26 +165,11 @@ int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const
         }
     }
 
-    /* update mtime baseline if job slot exists so watcher doesn't immediately re-upload what scheduler sent */
-    if (jm) {
-        for (int i = 0; i < MAX_ACTIVE_WORKER_JOBS; i++) {
-            if (jm->jobs[i].job_id == job_id) {
-                jm->jobs[i].latest_checkpoint_num = cp_num;
-                struct stat st;
-                if (stat(final_state, &st) == 0) {
-                    jm->jobs[i].last_cp_mtime = st.st_mtime;
-                    jm->jobs[i].last_cp_mtime_nsec = st.st_mtim.tv_nsec;
-                    jm->jobs[i].last_cp_size = st.st_size;
-                }
-                break;
-            }
-        }
-    }
-
     return 0;
 }
 
-/* sec 14: stop a running job gracefully for live migration onto another worker */
+/* sec 14: SIGTERM the job's process group; the reap loop follows up with SIGKILL after 2s,
+ * so heartbeats and other jobs keep running while this one writes its last checkpoint */
 int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
     if (!jm || !ctx) return -1;
     char tag[32];
@@ -207,49 +179,16 @@ int job_manager_migrate_job(JobManager *jm, WorkerContext *ctx, int job_id) {
         ActiveJob *aj = &jm->jobs[i];
         if (aj->is_running && aj->job_id == job_id) {
             log_line(tag, "Migrating Job %d (PID %d): Sending SIGTERM...", aj->job_id, aj->pid);
-
-            /* sec 14 step 1: SIGTERM gives job a window to write a final checkpoint */
+            aj->migrating = true;
+            aj->kill_deadline_ms = worker_get_time_ms() + MIGRATE_GRACE_MS;
             kill(-aj->pid, SIGTERM);
             kill(aj->pid, SIGTERM);
-
-            /* sec 14 step 2: wait up to 2s for clean exit while flushing output & checkpoints */
-            uint64_t start_wait = worker_get_time_ms();
-            bool exited = false;
-            int status = 0;
-
-            while (worker_get_time_ms() - start_wait < 2000) {
-                pid_t res = waitpid(aj->pid, &status, WNOHANG);
-                if (res == aj->pid) {
-                    exited = true;
-                    break;
-                }
-                job_manager_stream_output_for_job(aj, ctx);
-                job_manager_check_checkpoint_for_job(aj, ctx, true);
-                usleep(50000);
-            }
-
-            /* sec 14 step 3: force SIGKILL if process ignored SIGTERM past 2s */
-            if (!exited) {
-                log_line(tag, "Job %d did not exit within 2 seconds of SIGTERM; sending SIGKILL...", aj->job_id);
-                kill(-aj->pid, SIGKILL);
-                kill(aj->pid, SIGKILL);
-                waitpid(aj->pid, &status, 0);
-            }
-
-            /* push any final checkpoint or stdout written right before exit, then wipe local sandbox */
-            job_manager_check_checkpoint_for_job(aj, ctx, true);
-            job_manager_stream_output_for_job(aj, ctx);
-
-            cleanup_job_directory(aj->job_id);
-
-            aj->is_running = false;
-            jm->count--;
-
-            log_line(tag, "Job %d stopped for migration and cleaned up.", aj->job_id);
             return 0;
         }
     }
 
+    /* already finished here: still confirm, so the scheduler is never left waiting */
     log_line(tag, "Cannot migrate Job %d: job not found or not running.", job_id);
+    job_manager_send_stopped(ctx, job_id, 0);
     return -1;
 }

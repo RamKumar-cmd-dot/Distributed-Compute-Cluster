@@ -28,11 +28,11 @@
 
 /* sec 4b-4c: heartbeat & aging intervals */
 #define HEARTBEAT_INTERVAL_SEC      2
-#define HEARTBEAT_SUSPECTED_TIMEOUT 2
-#define HEARTBEAT_DEAD_TIMEOUT      6
+#define HEARTBEAT_GRACE_MS          500     /* slack for network jitter before a beat counts as missed */
+#define HEARTBEAT_DEAD_MISSES       3
+#define MIGRATE_GRACE_MS            2000    /* SIGTERM -> SIGKILL window */
 #define AGING_INTERVAL_SEC          10
 #define TELEMETRY_INTERVAL_MS       500
-#define WALLCLOCK_WATCH_INTERVAL_MS 500
 
 /* buffer sizes and limits */
 #define SCHEDULER_LOG_BUF_SIZE      (64 * 1024)   /* 64 KB */
@@ -43,6 +43,32 @@
 #define MAX_DIAGNOSIS_LEN           256
 #define SHA1_HEX_LEN                40
 #define MAX_HASH_LEN                65
+/* RLIMIT_AS slack above -ram, so a leaking job's resident memory can pass -ram and be killed
+ * and reported, instead of looping forever on failed mallocs */
+#define AS_HEADROOM_MB              64
+#define MAX_CHECKPOINT_BYTES        (1024 * 1024) /* checkpoints are meant to be a few KB */
+
+/* monotonic milliseconds, immune to wall clock jumps (laptop sleep, ntp) */
+static inline uint64_t osn_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+/* sec 3: username is 1..31 chars of letters, digits, _, - and . (shared by client and scheduler) */
+static inline bool osn_valid_username(const char *name) {
+    if (!name) return false;
+    size_t len = 0;
+    for (; name[len]; len++) {
+        char c = name[len];
+        if (len >= MAX_USERNAME_LEN - 1) return false;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-' || c == '.')) {
+            return false;
+        }
+    }
+    return len > 0;
+}
 
 /* worker lifecycle states */
 typedef enum {
@@ -90,7 +116,8 @@ typedef struct {
     int cpu_load;               /* 0 - 100 % */
     int running_jobs;
     int missed_heartbeats;
-    time_t last_heartbeat;
+    uint64_t last_heartbeat_ms; /* monotonic */
+    bool skip_next_report;      /* registration already carried the cache inventory */
     char ip[64];
     int port;
     int sock_fd;
@@ -110,7 +137,7 @@ typedef struct {
     int gpu_req;
     bool is_preemptible;
     int group_id;               /* 0 if unset */
-    int depends_on[MAX_DEPENDENCIES];
+    int *depends_on;            /* heap list, a whole group can exceed the wire limit */
     int num_dependencies;
     JobState state;
     int assigned_worker_id;
@@ -135,6 +162,8 @@ typedef struct {
     bool held_by_preemption;    /* hold until triggering P1 job starts */
     int preempted_by_p1_job_id; /* P1 job holding this preempted victim */
     int migrated_from_worker_id; /* exclude old worker on re-dispatch if another qualifies */
+    bool migrating;             /* still RUNNING, waiting for old worker to confirm the stop */
+    int stop_pending_worker_id; /* worker that has not yet confirmed killing this job */
 } JobInfo;
 
 /* sec 12: recurring cron template */
@@ -144,6 +173,7 @@ typedef struct {
     int run_count;
     char user[MAX_USERNAME_LEN];
     char binary_path[MAX_PATH_LEN];
+    char source_dir[MAX_PATH_LEN]; /* folder binary_path is read from, "" = scheduler's own */
     int cores_req;
     int ram_req_mb;
     int time_limit_sec;

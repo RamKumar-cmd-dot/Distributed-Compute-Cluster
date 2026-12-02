@@ -20,6 +20,7 @@ typedef struct {
 } LogSubscriber;
 
 #define MAX_CACHED_HASHES_PER_WORKER 256
+#define MAX_SKIP_LOG_PAIRS 1024
 
 typedef struct {
     char hashes[MAX_CACHED_HASHES_PER_WORKER][MAX_HASH_LEN];
@@ -46,17 +47,23 @@ typedef struct {
     ConnectedClient clients[MAX_CLIENTS];
     int num_clients;
 
-    /* bounded 1024-entry job table */
+    /* sec 4a: job table. at most MAX_JOB_QUEUE jobs may be waiting, finished records are kept */
     pthread_mutex_t queue_lock;
     pthread_cond_t schedule_cond;
-    JobInfo queue[MAX_JOB_QUEUE];
+    JobInfo *queue;
     int queue_count;
+    int queue_cap;
     int next_job_id;
+
+    /* sec 11: skip pairs already logged, so each is reported once */
+    struct { int skipped; int favored; } skip_log[MAX_SKIP_LOG_PAIRS];
+    int skip_log_next;
 
     /* sec 6: 64 KB per-job ring buffers and follow subscribers */
     pthread_mutex_t logs_lock;
-    char *job_logs[MAX_JOB_QUEUE];
-    uint32_t job_log_lens[MAX_JOB_QUEUE];
+    char **job_logs;
+    uint32_t *job_log_lens;
+    int logs_cap;
     LogSubscriber log_subscribers[MAX_CLIENTS];
     int num_log_subscribers;
 
@@ -70,8 +77,9 @@ typedef struct {
     WorkerCacheList *worker_caches[MAX_WORKERS];
 
     /* sec 14: latest saved checkpoint per job */
-    char *job_checkpoints[MAX_JOB_QUEUE];
-    uint32_t job_checkpoint_sizes[MAX_JOB_QUEUE];
+    char **job_checkpoints;
+    uint32_t *job_checkpoint_sizes;
+    int checkpoints_cap;
 
     /* sec 12: recurring cron templates */
     CronTemplate cron_templates[MAX_CRON_TEMPLATES];
@@ -97,7 +105,6 @@ void scheduler_append_job_output(SchedulerContext *ctx, int job_id, const char *
 int scheduler_get_job_output(SchedulerContext *ctx, int job_id, char **out_buf, uint32_t *out_len);
 int scheduler_subscribe_logs(SchedulerContext *ctx, int sock_fd, int job_id);
 void scheduler_unsubscribe_logs(SchedulerContext *ctx, int sock_fd);
-void scheduler_forward_job_output_to_subscribers(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len);
 void scheduler_notify_log_subscribers_eof(SchedulerContext *ctx, int job_id);
 
 /* client management */
@@ -108,7 +115,8 @@ void scheduler_broadcast_event(SchedulerContext *ctx, int job_id, const char *ev
 void scheduler_broadcast_event_to_user(SchedulerContext *ctx, const char *username, int job_id, const char *event_text);
 
 /* worker management */
-int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRegisterReqPayload *req, const char *ip, int port);
+int scheduler_register_worker(SchedulerContext *ctx, int sock_fd, const WorkerRegisterReqPayload *req,
+                              size_t req_len, const char *ip, int port);
 void scheduler_remove_worker(SchedulerContext *ctx, int worker_id);
 WorkerInfo *scheduler_find_worker_by_id(SchedulerContext *ctx, int worker_id);
 void scheduler_check_worker_heartbeats(SchedulerContext *ctx);

@@ -1,5 +1,4 @@
 #include "sched_internal.h"
-#include "socket_helper.h"
 #include "log.h"
 #include <stdio.h>
 #include <string.h>
@@ -61,42 +60,56 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
     if (!job) {
         pthread_mutex_unlock(&ctx->queue_lock);
         pthread_mutex_unlock(&ctx->workers_lock);
+        log_line("SCHEDULER", "Cancel of unknown Job %d requested by %s", job_id, username ? username : "?");
         if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
         return STATUS_ERR_NOT_FOUND;
     }
 
     /* reject canceling jobs that already finished or were already cancelled */
-    if (job->state == JOB_STATE_COMPLETED || job->state == JOB_STATE_FAILED ||
-        job->state == JOB_STATE_FAILED_PERMANENT || job->state == JOB_STATE_CANCELLED) {
+    if (scheduler_job_is_finished(job->state)) {
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d is already %s.", job_id, job_state_str(job->state));
         pthread_mutex_unlock(&ctx->queue_lock);
         pthread_mutex_unlock(&ctx->workers_lock);
-        if (msg_out) snprintf(msg_out, msg_len, "Job %d is already %s.", job_id, job_state_str(job->state));
         return STATUS_ERR_INVALID_REQ;
     }
 
-    int worker_to_kill = -1;
-    int worker_sock = -1;
-    char job_owner[MAX_USERNAME_LEN];
-    snprintf(job_owner, sizeof(job_owner), "%s", job->user);
+    const char *requester = username ? username : job->user;
+    JobState previous = job->state;
 
-    if (job->state == JOB_STATE_RUNNING) {
-        /* running job: credit reserved cores/RAM/GPU back and note worker socket for kill command */
-        job->state = JOB_STATE_CANCELLED;
-        job->end_time = time(NULL);
-        snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
-
+    if (previous == JOB_STATE_RUNNING) {
+        /* running job: credit reserved cores/RAM/GPU back and tell its worker to kill it */
         WorkerInfo *w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
         if (w) {
             scheduler_credit_worker_resources(w, job);
-            worker_to_kill = w->id;
-            worker_sock = w->sock_fd;
+            if (w->sock_fd >= 0) {
+                JobKillPayload kp;
+                kp.job_id = htonl(job_id);
+                scheduler_conn_send(w->sock_fd, MSG_WORKER_JOB_KILL, STATUS_OK, &kp, sizeof(kp));
+                job->stop_pending_worker_id = w->id;
+            }
         }
-    } else {
-        /* queued or waiting job: flip directly to CANCELLED */
-        job->state = JOB_STATE_CANCELLED;
-        job->end_time = time(NULL);
-        snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
     }
+
+    job->state = JOB_STATE_CANCELLED;
+    job->migrating = false;
+    job->held_by_preemption = false;
+    job->end_time = time(NULL);
+    snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
+
+    log_line("SCHEDULER", "Job %d %s -> CANCELLED (%srequested by %s)", job_id, job_state_str(previous),
+             previous == JOB_STATE_RUNNING ? "kill sent, " : "", requester);
+
+    /* push cancellation event to owner (and requester if another client cancelled it) */
+    char evt[256];
+    snprintf(evt, sizeof(evt), "[Event] Job %d %s -> CANCELLED (requested by %s).",
+             job_id, job_state_str(previous), requester);
+    scheduler_broadcast_event_to_user(ctx, job->user, job_id, evt);
+    if (strcmp(requester, job->user) != 0) {
+        scheduler_broadcast_event_to_user(ctx, requester, job_id, evt);
+    }
+
+    /* followers of a running job get EOF once its last output has arrived */
+    if (job->stop_pending_worker_id == 0) scheduler_notify_log_subscribers_eof(ctx, job_id);
 
     /* cascade cancel any downstream dependents and drop preemption holds if this was a P1 job */
     scheduler_check_dependencies_on_job_transition(ctx, job_id, JOB_STATE_CANCELLED);
@@ -105,120 +118,103 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
     pthread_mutex_unlock(&ctx->queue_lock);
     pthread_mutex_unlock(&ctx->workers_lock);
 
-    /* send MSG_WORKER_JOB_KILL outside locks so network write cannot stall queue/workers locks */
-    if (worker_to_kill > 0 && worker_sock >= 0) {
-        JobKillPayload kp;
-        kp.job_id = htonl(job_id);
-        send_msg(worker_sock, MSG_WORKER_JOB_KILL, STATUS_OK, &kp, sizeof(kp));
-    }
-
-    /* end any active 'logs <id> -f' streams waiting on this job */
-    scheduler_notify_log_subscribers_eof(ctx, job_id);
-
-    /* push cancellation event to owner (and requester if another client cancelled it) */
-    char evt[256];
-    snprintf(evt, sizeof(evt), "[Event] Job %d CANCELLED (requested by %s).", job_id, username ? username : job_owner);
-    scheduler_broadcast_event_to_user(ctx, job_owner, job_id, evt);
-    if (username && strcmp(username, job_owner) != 0) {
-        scheduler_broadcast_event_to_user(ctx, username, job_id, evt);
-    }
-
-    if (worker_to_kill > 0) {
-        log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",
-                 job_id, username ? username : job_owner);
-    } else {
-        log_line("SCHEDULER", "Job %d QUEUED -> CANCELLED (requested by %s)",
-                 job_id, username ? username : job_owner);
-    }
-
     scheduler_trigger_scheduling(ctx);
 
     if (msg_out) snprintf(msg_out, msg_len, "Job %d cancelled successfully.", job_id);
     return STATUS_OK;
 }
 
-/* sec 14: stop a RUNNING job gracefully on its worker and re-queue it to resume from checkpoint elsewhere */
+/* sec 14: ask the worker to stop a RUNNING job; it is requeued when the worker confirms */
 int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *username, int *from_worker_id_out, int *checkpoint_seq_out, char *msg_out, size_t msg_len) {
     if (!ctx) return -1;
+    const char *requester = username ? username : "?";
 
     /* obey global lock hierarchy workers_lock -> queue_lock */
     pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
+
+    int status = STATUS_OK;
     JobInfo *job = scheduler_find_job(ctx, job_id);
+    WorkerInfo *w = NULL;
     if (!job) {
-        pthread_mutex_unlock(&ctx->queue_lock);
-        pthread_mutex_unlock(&ctx->workers_lock);
+        status = STATUS_ERR_NOT_FOUND;
         if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
-        return STATUS_ERR_NOT_FOUND;
-    }
-
-    if (job->state != JOB_STATE_RUNNING) {
-        JobState st = job->state;
-        pthread_mutex_unlock(&ctx->queue_lock);
-        pthread_mutex_unlock(&ctx->workers_lock);
+    } else if (job->state != JOB_STATE_RUNNING) {
+        status = STATUS_ERR_INVALID_REQ;
         if (msg_out) snprintf(msg_out, msg_len, "Job %d is not RUNNING (current state: %s).",
-                             job_id, job_state_str(st));
-        return STATUS_ERR_INVALID_REQ;
-    }
-
-    int from_worker_id = job->assigned_worker_id;
-    int cp_seq = job->latest_checkpoint_num;
-    if (from_worker_id_out) *from_worker_id_out = from_worker_id;
-    if (checkpoint_seq_out) *checkpoint_seq_out = cp_seq;
-
-    char job_owner[MAX_USERNAME_LEN];
-    snprintf(job_owner, sizeof(job_owner), "%s", job->user);
-
-    /* refund source worker's capacity right away */
-    int worker_sock = -1;
-    if (from_worker_id > 0) {
-        WorkerInfo *w = scheduler_find_worker_by_id(ctx, from_worker_id);
-        if (w) {
-            scheduler_credit_worker_resources(w, job);
-            worker_sock = w->sock_fd;
+                             job_id, job_state_str(job->state));
+    } else if (job->migrating) {
+        status = STATUS_ERR_INVALID_REQ;
+        if (msg_out) snprintf(msg_out, msg_len, "Job %d is already being migrated.", job_id);
+    } else {
+        w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
+        if (!w || w->sock_fd < 0) {
+            status = STATUS_ERR_INVALID_REQ;
+            if (msg_out) snprintf(msg_out, msg_len, "Worker %d of Job %d is unreachable.",
+                                 job->assigned_worker_id, job_id);
         }
     }
 
-    /* sec 14: return to QUEUED without incrementing attempts; tag origin worker so scheduler prefers another node */
-    job->state = JOB_STATE_QUEUED;
-    job->assigned_worker_id = 0;
-    job->worker_pid = 0;
-    job->queued_time = time(NULL);
-    job->migrated_from_worker_id = from_worker_id;
+    if (status != STATUS_OK) {
+        pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
+        log_line("SCHEDULER", "Migration of Job %d requested by %s rejected", job_id, requester);
+        return status;
+    }
+
+    if (from_worker_id_out) *from_worker_id_out = w->id;
+    if (checkpoint_seq_out) *checkpoint_seq_out = job->latest_checkpoint_num;
+
+    /* sec 14: SIGTERM -> up to 2s for a final checkpoint -> SIGKILL, all on the worker */
+    job->migrating = true;
+    JobMigrateCmdPayload mp;
+    mp.job_id = htonl(job_id);
+    scheduler_conn_send(w->sock_fd, MSG_WORKER_JOB_MIGRATE_CMD, STATUS_OK, &mp, sizeof(mp));
+
+    log_line("SCHEDULER", "Job %d RUNNING: migration off Worker %d requested by %s",
+             job_id, w->id, requester);
+    if (msg_out) {
+        snprintf(msg_out, msg_len, "Migrating Job %d off Worker %d. It will resume from checkpoint #%d.",
+                 job_id, w->id, job->latest_checkpoint_num);
+    }
 
     pthread_mutex_unlock(&ctx->queue_lock);
     pthread_mutex_unlock(&ctx->workers_lock);
-
-    /* instruct old worker to SIGTERM -> wait up to 2s for final checkpoint -> SIGKILL */
-    if (from_worker_id > 0 && worker_sock >= 0) {
-        JobMigrateCmdPayload mp;
-        mp.job_id = htonl(job_id);
-        send_msg(worker_sock, MSG_WORKER_JOB_MIGRATE_CMD, STATUS_OK, &mp, sizeof(mp));
-    }
-
-    /* close old follow streams tied to the previous worker run */
-    scheduler_notify_log_subscribers_eof(ctx, job_id);
-
-    /* broadcast migration event to owner/requester */
-    char evt[256];
-    snprintf(evt, sizeof(evt), "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
-             job_id, from_worker_id, cp_seq);
-    scheduler_broadcast_event_to_user(ctx, job_owner, job_id, evt);
-    if (username && strcmp(username, job_owner) != 0) {
-        scheduler_broadcast_event_to_user(ctx, username, job_id, evt);
-    }
-
-    log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (migrated off Worker %d, resumes from checkpoint #%d)",
-             job_id, from_worker_id, cp_seq);
-
-    if (msg_out) {
-        snprintf(msg_out, msg_len, "Migrating Job %d off Worker %d. It will resume from checkpoint #%d.",
-                 job_id, from_worker_id, cp_seq);
-    }
-
-    scheduler_trigger_scheduling(ctx);
-
     return STATUS_OK;
+}
+
+/* sec 9/10/14: the worker confirmed a killed or migrated job is gone, its last checkpoint came first */
+void scheduler_handle_job_stopped(SchedulerContext *ctx, int worker_id, int job_id, uint32_t peak_ram_mb) {
+    pthread_mutex_lock(&ctx->workers_lock);
+    pthread_mutex_lock(&ctx->queue_lock);
+
+    JobInfo *job = scheduler_find_job(ctx, job_id);
+    if (job && job->state == JOB_STATE_RUNNING && job->migrating && job->assigned_worker_id == worker_id) {
+        /* migration complete: back to QUEUED without costing an attempt, avoid this worker next time */
+        WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
+        if (w) scheduler_credit_worker_resources(w, job);
+        scheduler_requeue_job(job);
+        job->migrated_from_worker_id = worker_id;
+
+        log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (migrated off Worker %d, resumes from checkpoint #%d)",
+                 job_id, worker_id, job->latest_checkpoint_num);
+        char evt[256];
+        snprintf(evt, sizeof(evt), "[Event] Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
+                 job_id, worker_id, job->latest_checkpoint_num);
+        scheduler_broadcast_event_to_user(ctx, job->user, job_id, evt);
+    } else if (job && job->stop_pending_worker_id == worker_id) {
+        /* preempted job may run again now; cancelled job's followers can be released */
+        job->stop_pending_worker_id = 0;
+        if (scheduler_job_is_finished(job->state)) {
+            if (peak_ram_mb > job->peak_ram_mb) job->peak_ram_mb = peak_ram_mb;
+            scheduler_notify_log_subscribers_eof(ctx, job_id);
+        }
+    }
+
+    ctx->schedule_epoch++;
+    pthread_cond_signal(&ctx->schedule_cond);
+    pthread_mutex_unlock(&ctx->queue_lock);
+    pthread_mutex_unlock(&ctx->workers_lock);
 }
 
 /* process worker's terminal job report (COMPLETED / FAILED / CANCELLED) and trigger downstream DAG & resched */
@@ -229,37 +225,27 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
     int job_id = ntohl(update->job_id);
     if (job_id <= 0) job_id = update->job_id;
 
+    JobState st = update->state;
+    if (st < JOB_STATE_WAITING || st > JOB_STATE_FAILED_PERMANENT) {
+        st = (JobState)ntohl(update->state);
+    }
+
+    /* only the worker currently running the job may finish it, anything else is stale */
     JobInfo *job = scheduler_find_job(ctx, job_id);
-    if (job && (job->state == JOB_STATE_CANCELLED || job->state == JOB_STATE_QUEUED || job->held_by_preemption ||
-                (job->assigned_worker_id > 0 && worker_id > 0 && job->assigned_worker_id != worker_id))) {
-        /* ignore stale completion from old worker after cancel, preemption, or migration */
-        pthread_cond_signal(&ctx->schedule_cond);
-        pthread_mutex_unlock(&ctx->queue_lock);
-        pthread_mutex_unlock(&ctx->workers_lock);
-        return;
-    }
+    if (job && job->state == JOB_STATE_RUNNING && scheduler_job_is_finished(st) &&
+        !(job->assigned_worker_id > 0 && worker_id > 0 && job->assigned_worker_id != worker_id)) {
+        /* return job's cores/RAM/GPU reservation back to worker's free pool */
+        WorkerInfo *w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
+        if (w) scheduler_credit_worker_resources(w, job);
 
-    /* return job's cores/RAM/GPU reservation back to worker's free pool */
-    WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
-    if (!w && job && job->assigned_worker_id > 0) {
-        w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
-    }
-
-    if (w && job) {
-        scheduler_credit_worker_resources(w, job);
-    }
-
-    /* record exit code, signal, peak RAM, diagnosis string, and push completion event */
-    if (job) {
-        JobState st = update->state;
-        if (st < JOB_STATE_WAITING || st > JOB_STATE_FAILED_PERMANENT) {
-            st = (JobState)ntohl(update->state);
-        }
+        /* record exit code, signal, peak RAM, diagnosis string, and push completion event */
         job->state = st;
+        job->migrating = false;
         job->exit_code = ntohl(update->exit_code);
         job->term_signal = ntohl(update->term_signal);
-        job->peak_ram_mb = ntohl(update->peak_ram_mb);
-        snprintf(job->diagnosis, sizeof(job->diagnosis), "%s", update->diagnosis);
+        uint32_t peak = ntohl(update->peak_ram_mb);
+        if (peak > job->peak_ram_mb) job->peak_ram_mb = peak;
+        snprintf(job->diagnosis, sizeof(job->diagnosis), "%.*s", MAX_DIAGNOSIS_LEN - 1, update->diagnosis);
         job->end_time = time(NULL);
 
         char evt[512];
@@ -267,12 +253,12 @@ void scheduler_handle_job_completion(SchedulerContext *ctx, int worker_id, const
             log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (exit code 0)", job->id);
             snprintf(evt, sizeof(evt), "[Event] Job %d COMPLETED successfully.", job->id);
         } else if (job->state == JOB_STATE_CANCELLED) {
-            log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (requested by %s)", job->id, job->user);
-            snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING -> CANCELLED (requested by %s).", job->id, job->user);
+            log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (by Worker %d)", job->id, worker_id);
+            snprintf(evt, sizeof(evt), "[Event] Job %d RUNNING -> CANCELLED.", job->id);
         } else {
             log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Diagnosis: %s)",
                      job->id, job->diagnosis[0] ? job->diagnosis : "exit non-zero");
-            snprintf(evt, sizeof(evt), "[Event] Job %d FAILED. Reason: %s",
+            snprintf(evt, sizeof(evt), "[Event] Job %d FAILED. Reason: %s.",
                      job->id, job->diagnosis[0] ? job->diagnosis : "failed");
         }
         scheduler_broadcast_event_to_user(ctx, job->user, job->id, evt);

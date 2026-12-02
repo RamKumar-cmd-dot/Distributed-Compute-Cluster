@@ -131,7 +131,8 @@ void client_handle_status_cmd(int sock_fd, const char *cmd_line) {
             printf("- CPU Time: %.1fs\n", resp->cpu_time_sec);
         } else if (st == JOB_STATE_COMPLETED || st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT || st == JOB_STATE_CANCELLED) {
             uint32_t peak = ntohl(resp->peak_ram_mb);
-            if (peak > 0) {
+            /* sec 5d: every job that ran shows its peak, even when it rounds down to 0 */
+            if (peak > 0 || wid > 0) {
                 printf("- Peak RAM: %uMB / %dMB Limit\n", peak, ram_lim);
             }
         }
@@ -150,7 +151,7 @@ void client_handle_status_cmd(int sock_fd, const char *cmd_line) {
         /* show human-readable crash/signal/cancellation reason if available */
         if (st == JOB_STATE_FAILED || st == JOB_STATE_FAILED_PERMANENT) {
             if (resp->diagnosis[0] != '\0') {
-                printf("[ERROR] Job %d Failed. Diagnosis: %s\n", jid, resp->diagnosis);
+                printf("[ERROR] Job %d Failed. Diagnosis: %s.\n", jid, resp->diagnosis);
                 printf("[Job %d] Diagnosis: %s\n", jid, resp->diagnosis);
             }
         } else if (st == JOB_STATE_CANCELLED) {
@@ -388,7 +389,15 @@ void client_handle_cancel_cron_cmd(int sock_fd, const char *username, const char
 }
 
 /* parse command verb and route to handler (returns 1 to exit client REPL, 0 otherwise) */
-int client_dispatch_command(int sock_fd, const char *username, const char *line) {
+int client_dispatch_command(int sock_fd, const char *username, const char *input) {
+    /* ignore stray spaces around the command */
+    char line[1024];
+    while (*input == ' ' || *input == '\t') input++;
+    snprintf(line, sizeof(line), "%s", input);
+    for (size_t n = strlen(line); n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t'); n--) {
+        line[n - 1] = '\0';
+    }
+
     if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) {
         printf("[Client] Goodbye.\n");
         return 1;

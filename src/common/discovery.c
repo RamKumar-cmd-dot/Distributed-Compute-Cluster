@@ -20,7 +20,7 @@ static volatile bool responder_running = false;
 static int responder_tcp_port = 0;
 static char responder_advertised_ip[64] = {0};
 
-/* sec 2c: UDP broadcast discovery helper for clients, falling back to static IP:port if given */
+/* sec 2c: UDP broadcast discovery shared by workers and clients, falling back to static IP:port if given */
 int client_discover_scheduler(int discovery_port,
                               const char *fallback_ip,
                               int fallback_port,
@@ -52,45 +52,49 @@ int client_discover_scheduler(int discovery_port,
     memset(&req_pkt.pay, 0, sizeof(req_pkt.pay));
     strncpy(req_pkt.pay.sender_type, sender_type ? sender_type : "client", sizeof(req_pkt.pay.sender_type) - 1);
 
-    /* probe up to DISCOVERY_RETRY_COUNT times (2s poll wait per attempt) */
+    /* probe up to DISCOVERY_RETRY_COUNT times, each attempt listening the full 2 seconds */
     for (int attempt = 1; attempt <= DISCOVERY_RETRY_COUNT; attempt++) {
         broadcast_udp_packet(fd, discovery_port, &req_pkt, sizeof(req_pkt));
+        uint64_t deadline = osn_now_ms() + DISCOVERY_TIMEOUT_SEC * 1000ULL;
 
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
+        for (uint64_t now = osn_now_ms(); now < deadline; now = osn_now_ms()) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
 
-        int pret = poll(&pfd, 1, DISCOVERY_TIMEOUT_SEC * 1000);
-        if (pret > 0 && (pfd.revents & POLLIN)) {
+            int pret = poll(&pfd, 1, (int)(deadline - now));
+            if (pret < 0 && errno == EINTR) {
+                /* ctrl+c during discovery: give up so the caller can react */
+                close(fd);
+                return DISCOVERY_ERROR;
+            }
+            if (pret <= 0) break;
+
             struct sockaddr_in from_addr;
             socklen_t from_len = sizeof(from_addr);
             char resp_buf[sizeof(MsgHeader) + sizeof(DiscoveryRespPayload) + 64];
             ssize_t n = recvfrom(fd, resp_buf, sizeof(resp_buf), 0, (struct sockaddr *)&from_addr, &from_len);
+            if (n < (ssize_t)(sizeof(MsgHeader) + sizeof(DiscoveryRespPayload))) continue;
 
-            if (n >= (ssize_t)(sizeof(MsgHeader) + sizeof(DiscoveryRespPayload))) {
-                MsgHeader *rhdr = (MsgHeader *)resp_buf;
-                uint32_t magic = ntohl(rhdr->magic);
-                uint16_t type = ntohs(rhdr->msg_type);
+            MsgHeader *rhdr = (MsgHeader *)resp_buf;
+            if (ntohl(rhdr->magic) != PROTO_MAGIC || ntohs(rhdr->msg_type) != MSG_DISCOVERY_RESP) continue;
 
-                if (magic == PROTO_MAGIC && type == MSG_DISCOVERY_RESP) {
-                    DiscoveryRespPayload *rpay = (DiscoveryRespPayload *)(resp_buf + sizeof(MsgHeader));
-                    int port = ntohl((uint32_t)rpay->tcp_port);
+            DiscoveryRespPayload *rpay = (DiscoveryRespPayload *)(resp_buf + sizeof(MsgHeader));
+            int port = ntohl((uint32_t)rpay->tcp_port);
 
-                    /* use explicit advertised IP if provided, otherwise extract packet sender IP */
-                    char ip_str[64] = {0};
-                    if (rpay->scheduler_ip[0] != '\0' && strcmp(rpay->scheduler_ip, "0.0.0.0") != 0) {
-                        snprintf(ip_str, sizeof(ip_str), "%s", rpay->scheduler_ip);
-                    } else {
-                        inet_ntop(AF_INET, &from_addr.sin_addr, ip_str, sizeof(ip_str));
-                    }
+            /* use explicit advertised IP if provided, otherwise extract packet sender IP */
+            char ip_str[64] = {0};
+            if (rpay->scheduler_ip[0] != '\0' && strcmp(rpay->scheduler_ip, "0.0.0.0") != 0) {
+                snprintf(ip_str, sizeof(ip_str), "%.63s", rpay->scheduler_ip);
+            } else {
+                inet_ntop(AF_INET, &from_addr.sin_addr, ip_str, sizeof(ip_str));
+            }
 
-                    if (port > 0) {
-                        snprintf(out_ip, 64, "%s", ip_str);
-                        *out_port = port;
-                        close(fd);
-                        return DISCOVERY_SUCCESS;
-                    }
-                }
+            if (port > 0 && port <= 65535) {
+                snprintf(out_ip, 64, "%s", ip_str);
+                *out_port = port;
+                close(fd);
+                return DISCOVERY_SUCCESS;
             }
         }
     }

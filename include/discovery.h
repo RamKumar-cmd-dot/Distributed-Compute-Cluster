@@ -7,7 +7,7 @@
 #define DISCOVERY_FALLBACK        1
 #define DISCOVERY_ERROR          -1
 
-/* sec 2c: UDP discovery (3 attempts, 2s wait each, then fallback if provided) */
+/* sec 2c: UDP discovery for workers and clients (3 attempts, 2s wait each, then fallback) */
 int client_discover_scheduler(int discovery_port,
                               const char *fallback_ip,
                               int fallback_port,

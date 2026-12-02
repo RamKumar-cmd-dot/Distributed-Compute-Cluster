@@ -10,11 +10,20 @@
 #include <dirent.h>
 #include <arpa/inet.h>
 
+/* most output sent in one flush */
+#define MAX_STREAM_BACKLOG (4 * 1024 * 1024)
+
 /* recursively delete sandbox directory without following symlinks outside it */
 static int remove_dir_recursive(const char *path) {
-    DIR *d = opendir(path);
+    /* O_NOFOLLOW: a symlink in place of the folder is removed itself, never entered */
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) {
+        return (errno == ENOENT) ? 0 : unlink(path);
+    }
+    DIR *d = fdopendir(dfd);
     if (!d) {
-        return (errno == ENOENT) ? 0 : -1;
+        close(dfd);
+        return -1;
     }
 
     struct dirent *ent;
@@ -39,33 +48,51 @@ static int remove_dir_recursive(const char *path) {
     return rmdir(path);
 }
 
-/* claim /tmp/osn_job_<id> for this worker PID so an old worker finishing migration won't wipe it */
+/* give the job a brand new /tmp/osn_job_<id>: leftovers of an earlier run (stale checkpoint,
+ * old output, or a symlink planted by another job) must never leak into this one */
 void claim_job_directory(int job_id) {
     char dir_path[512];
-    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
+    snprintf(dir_path, sizeof(dir_path), OSN_JOB_DIR_FMT, job_id);
+
+    remove_dir_recursive(dir_path);
     mkdir(dir_path, 0755);
 
+    /* remember which worker process owns it, several workers may share one /tmp */
     char owner_path[576];
     snprintf(owner_path, sizeof(owner_path), "%s/.owner", dir_path);
-    long prev_owner = 0;
-    FILE *rf = fopen(owner_path, "r");
-    if (rf) {
-        if (fscanf(rf, "%ld", &prev_owner) != 1) prev_owner = 0;
-        fclose(rf);
-    }
-
-    long my_pid = (long)getpid();
-    if (prev_owner > 0 && prev_owner != my_pid) {
-        char old_log[576];
-        snprintf(old_log, sizeof(old_log), "%s/output.log", dir_path);
-        unlink(old_log);
-    }
-
     FILE *wf = fopen(owner_path, "w");
     if (wf) {
-        fprintf(wf, "%ld\n", my_pid);
+        fprintf(wf, "%ld\n", (long)getpid());
         fclose(wf);
     }
+}
+
+/* walk /tmp/osn_job_<id>[/subdir]/name with O_NOFOLLOW at every step.
+ * the job runs as nobody and could otherwise point these at root-only files */
+int open_job_file(int job_id, const char *subdir, const char *name) {
+    char dir_path[512];
+    snprintf(dir_path, sizeof(dir_path), OSN_JOB_DIR_FMT, job_id);
+
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) return -1;
+    if (subdir) {
+        int sub = openat(dfd, subdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        close(dfd);
+        if (sub < 0) return -1;
+        dfd = sub;
+    }
+
+    /* O_NONBLOCK so a fifo planted by the job cannot hang the worker */
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    close(dfd);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink > 1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 /* wipe temporary per-job sandbox folder /tmp/osn_job_<id> if still owned by this worker */
@@ -91,11 +118,19 @@ int cleanup_job_directory(int job_id) {
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx) {
     if (!ctx || ctx->sock_fd < 0) return;
 
-    char log_path[512];
-    snprintf(log_path, sizeof(log_path), "/tmp/osn_job_%d/output.log", aj->job_id);
-
-    int fd = open(log_path, O_RDONLY);
+    int fd = open_job_file(aj->job_id, NULL, "output.log");
     if (fd < 0) return;
+
+    /* only read what exists now, a job printing non-stop must not trap the worker here */
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return;
+    }
+    off_t end = st.st_size;
+    if (end - aj->log_offset > MAX_STREAM_BACKLOG) {
+        aj->log_offset = end - MAX_STREAM_BACKLOG; /* far behind: jump to the recent output */
+    }
 
     /* resume reading from where the previous flush stopped */
     if (lseek(fd, aj->log_offset, SEEK_SET) < 0) {
@@ -106,7 +141,7 @@ void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx) {
     /* stream available output in 4KB chunks */
     char chunk[4096];
     ssize_t n = 0;
-    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+    while (aj->log_offset < end && (n = read(fd, chunk, sizeof(chunk))) > 0) {
         char packet[sizeof(JobOutputPayload) + sizeof(chunk)];
         JobOutputPayload *out_p = (JobOutputPayload *)packet;
         out_p->job_id = htonl(aj->job_id);

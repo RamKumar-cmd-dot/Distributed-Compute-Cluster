@@ -1,6 +1,5 @@
 #include "client.h"
 #include "socket_helper.h"
-#include "sha1.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,13 +54,15 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     size_t cur_len = 0;
     for (int i = 1; i < flag_start; i++) {
         size_t tlen = strlen(tokens[i]);
-        if (cur_len + tlen + 2 < sizeof(binary_path)) {
-            if (cur_len > 0) {
-                binary_path[cur_len++] = ' ';
-            }
-            strcpy(binary_path + cur_len, tokens[i]);
-            cur_len += tlen;
+        if (cur_len + tlen + 2 >= sizeof(binary_path)) {
+            printf("[Client] Error: Command is too long.\n");
+            return;
         }
+        if (cur_len > 0) {
+            binary_path[cur_len++] = ' ';
+        }
+        strcpy(binary_path + cur_len, tokens[i]);
+        cur_len += tlen;
     }
 
     int cores = 0;
@@ -97,6 +98,10 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
             }
         } else if (strcmp(tokens[i], "-every") == 0 && i + 1 < num_tokens) {
             cron_interval = atoi(tokens[++i]);
+            if (cron_interval <= 0) {
+                printf("[Client] Error: -every <seconds> must be a positive integer.\n");
+                return;
+            }
         } else if (strcmp(tokens[i], "-depends-on") == 0 && i + 1 < num_tokens) {
             /* encode group dependencies 'gN' as negative ints (-N) and job ids as positive ints */
             char *dep_str = tokens[++i];
@@ -131,11 +136,6 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
         printf("[Client] Error: Cannot combine -every with -depends-on.\n");
         return;
     }
-    if (cron_interval < 0) {
-        printf("[Client] Error: -every <seconds> must be a positive integer.\n");
-        return;
-    }
-
     if (cores <= 0) {
         printf("[Client] Error: -cores <num> is required and must be > 0.\n");
         return;
@@ -162,14 +162,9 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
     memset(&req, 0, sizeof(req));
     snprintf(req.user, sizeof(req.user), "%s", username);
     snprintf(req.binary_path, sizeof(req.binary_path), "%s", binary_path);
-
-    /* compute local binary SHA-1 if readable so scheduler knows its content key for worker cache matching */
-    char bin_file[MAX_PATH_LEN];
-    snprintf(bin_file, sizeof(bin_file), "%s", binary_path);
-    char *sp = strchr(bin_file, ' ');
-    if (sp) *sp = '\0';
-    if (access(bin_file, R_OK) == 0) {
-        sha1_file(bin_file, req.binary_hash);
+    /* the path goes as typed; our folder lets a scheduler on this machine find a relative one */
+    if (!getcwd(req.client_cwd, sizeof(req.client_cwd))) {
+        req.client_cwd[0] = '\0';
     }
 
     req.cores = htonl(cores);

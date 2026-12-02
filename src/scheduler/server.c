@@ -37,23 +37,22 @@ static void run_connection_handler(ConnArgs *args) {
     }
 
     if (hdr.msg_type == MSG_WORKER_REGISTER_REQ && hdr.payload_len >= sizeof(WorkerRegisterReqPayload)) {
-        /* worker registration: allocate worker id, reply with id, then enter worker message loop */
+        /* worker registration: assign id and reply (both inside register), then enter the message loop */
         WorkerRegisterReqPayload *reg_req = (WorkerRegisterReqPayload *)payload;
-        int worker_id = scheduler_register_worker(ctx, sock_fd, reg_req, client_ip, client_port);
+        int worker_id = -1;
+        if (scheduler_conn_open(sock_fd) == 0) {
+            worker_id = scheduler_register_worker(ctx, sock_fd, reg_req, hdr.payload_len, client_ip, client_port);
+        }
         free(payload);
 
         if (worker_id < 0) {
             send_msg(sock_fd, MSG_WORKER_REGISTER_RESP, STATUS_ERR_GENERIC, NULL, 0);
-            close(sock_fd);
+            scheduler_conn_close(sock_fd);
             return;
         }
 
-        WorkerRegisterRespPayload resp;
-        memset(&resp, 0, sizeof(resp));
-        resp.worker_id = htonl(worker_id);
-        send_msg(sock_fd, MSG_WORKER_REGISTER_RESP, STATUS_OK, &resp, sizeof(resp));
-
         scheduler_handle_worker_session(ctx, worker_id, sock_fd);
+        scheduler_conn_close(sock_fd);
 
     } else if (hdr.msg_type == MSG_CLIENT_LOGIN_REQ && hdr.payload_len >= sizeof(LoginReqPayload)) {
         /* client login: validate username, register session slot, then enter client request loop */
@@ -69,19 +68,14 @@ static void run_connection_handler(ConnArgs *args) {
             return;
         }
 
-        int slot = scheduler_add_client(ctx, sock_fd, username);
-        if (slot < 0) {
+        if (scheduler_conn_open(sock_fd) < 0 || scheduler_add_client(ctx, sock_fd, username) < 0) {
             send_msg(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_ERR_QUEUE_FULL, NULL, 0);
-            close(sock_fd);
+            scheduler_conn_close(sock_fd);
             return;
         }
 
-        LoginRespPayload lresp;
-        memset(&lresp, 0, sizeof(lresp));
-        snprintf(lresp.message, sizeof(lresp.message), "Welcome %s", username);
-        send_msg(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_OK, &lresp, sizeof(lresp));
-
         scheduler_handle_client_session(ctx, username, sock_fd);
+        scheduler_conn_close(sock_fd);
 
     } else {
         /* unknown handshake packet: close connection */
@@ -123,8 +117,10 @@ void *scheduler_listener_thread_fn(void *arg) {
         if (client_sock < 0) {
             if (!ctx->running) break;
             if (errno == EINTR) continue;
+            usleep(100000); /* out of descriptors or similar: back off instead of spinning */
             continue;
         }
+        set_cloexec(client_sock);
 
         /* bundle peer IP/port + fd for the new thread */
         ConnArgs *args = malloc(sizeof(ConnArgs));

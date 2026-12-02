@@ -46,6 +46,8 @@ int main(int argc, char *argv[]) {
     sa.sa_handler = sigint_handler;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    /* a vanished peer must surface as a send error, never kill the scheduler */
+    signal(SIGPIPE, SIG_IGN);
 
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo_str);
 

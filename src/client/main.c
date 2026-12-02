@@ -9,23 +9,6 @@
 #include <poll.h>
 #include <sys/socket.h>
 
-/* sec 3: verify username length (1..31 chars) and restrict to letters, digits, _, -, . */
-static bool is_valid_username(const char *name) {
-    if (!name) return false;
-    size_t len = strlen(name);
-    if (len < 1 || len > 31) return false;
-    for (size_t i = 0; i < len; i++) {
-        char c = name[i];
-        if (!((c >= 'a' && c <= 'z') ||
-              (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') ||
-              c == '_' || c == '-' || c == '.')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /* sec 2c: discover scheduler via UDP broadcast first, using optional IP:port only as fallback */
 static int perform_discovery(int discovery_port, const char *fallback_ip, int fallback_port, char *out_ip, int *out_port) {
     printf("[Client] Looking for Scheduler via UDP discovery (port %d)...\n", discovery_port);
@@ -145,7 +128,13 @@ int main(int argc, char *argv[]) {
     /* parse optional <fallback_ip> <fallback_port> and dashed flags in any order */
     for (int idx = 1; idx < argc; idx++) {
         if (strcmp(argv[idx], "-user") == 0 && idx + 1 < argc) {
-            snprintf(username, sizeof(username), "%s", argv[++idx]);
+            /* never truncate a name that does not fit, ask for another one instead */
+            const char *name = argv[++idx];
+            if (osn_valid_username(name)) {
+                snprintf(username, sizeof(username), "%s", name);
+            } else {
+                fprintf(stderr, "Invalid username '%s'. Must be 1-31 characters (alphanumeric, _, -, .).\n", name);
+            }
         } else if (strcmp(argv[idx], "-discovery-port") == 0 && idx + 1 < argc) {
             discovery_port = atoi(argv[++idx]);
         } else if (argv[idx][0] != '-' && fallback_ip[0] == '\0') {
@@ -161,6 +150,7 @@ int main(int argc, char *argv[]) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = client_sigint_handler;
     sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
 
     /* sec 2c: find scheduler via UDP broadcast first */
     char active_ip[64] = {0};
@@ -178,14 +168,7 @@ int main(int argc, char *argv[]) {
     }
     printf("[Client] Connected to Scheduler.\n");
 
-    /* sec 3: validate -user flag or prompt interactively until username passes */
-    if (username[0] != '\0') {
-        if (!is_valid_username(username)) {
-            fprintf(stderr, "Invalid username '%s'. Must be 1-31 characters (alphanumeric, _, -, .).\n", username);
-            username[0] = '\0';
-        }
-    }
-
+    /* sec 3: prompt interactively until username passes, unless -user already did */
     while (username[0] == '\0') {
         char buf[MAX_USERNAME_LEN * 2];
         printf("Username: ");
@@ -201,9 +184,8 @@ int main(int argc, char *argv[]) {
             close(sock_fd);
             return 1;
         }
-        if (is_valid_username(buf)) {
-            strncpy(username, buf, sizeof(username) - 1);
-            username[sizeof(username) - 1] = '\0';
+        if (osn_valid_username(buf)) {
+            snprintf(username, sizeof(username), "%.*s", MAX_USERNAME_LEN - 1, buf);
         } else {
             printf("Invalid username. Allowed characters: letters, digits, _, -, . (1 to 31 chars). Please try again.\n");
         }

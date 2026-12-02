@@ -12,13 +12,11 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <arpa/inet.h>
 #include <libgen.h>
-#if defined(__APPLE__)
-#include <libkern/OSByteOrder.h>
-#define htobe64(x) OSSwapHostToBigInt64(x)
-#else
-#include <endian.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
 #endif
 
 /* zero-initialize active job table */
@@ -81,6 +79,28 @@ int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx) {
     return ret;
 }
 
+/* tell the scheduler a job could not even be started, so it never stays RUNNING forever */
+static void report_start_failure(WorkerContext *ctx, int job_id, const char *reason) {
+    if (!ctx || ctx->sock_fd < 0) return;
+    JobStatusUpdatePayload upd;
+    memset(&upd, 0, sizeof(upd));
+    upd.job_id = htonl(job_id);
+    upd.state = (JobState)JOB_STATE_FAILED;
+    upd.exit_code = htonl(127);
+    snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Worker could not start the job: %s", reason);
+    send_msg(ctx->sock_fd, MSG_WORKER_JOB_STATUS_UPDATE, STATUS_OK, &upd, sizeof(upd));
+    cleanup_job_directory(job_id);
+}
+
+/* confirm a killed or migrated job is gone; its last output and checkpoint were sent first */
+void job_manager_send_stopped(WorkerContext *ctx, int job_id, uint32_t peak_ram_mb) {
+    if (!ctx || ctx->sock_fd < 0) return;
+    JobStoppedPayload sp;
+    sp.job_id = htonl(job_id);
+    sp.peak_ram_mb = htonl(peak_ram_mb);
+    send_msg(ctx->sock_fd, MSG_WORKER_JOB_STOPPED, STATUS_OK, &sp, sizeof(sp));
+}
+
 /* sec 5a & 13: resolve executable (cache / payload / PATH), fork sandboxed child, and start tracking job */
 int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchPayload *dispatch, uint32_t total_payload_len) {
     if (!jm || !ctx || !dispatch) return -1;
@@ -93,11 +113,6 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
             break;
         }
     }
-    if (slot < 0) {
-        log_line("WORKER", "Error: Worker job capacity full (%d jobs)", MAX_ACTIVE_WORKER_JOBS);
-        return -1;
-    }
-
     /* unpack dispatch metadata (network byte order with host-order guard) */
     int job_id = ntohl(dispatch->job_id);
     if (job_id <= 0) job_id = dispatch->job_id;
@@ -133,6 +148,12 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         }
     }
 
+    if (slot < 0) {
+        log_line(tag, "Error: Worker job capacity full (%d jobs)", MAX_ACTIVE_WORKER_JOBS);
+        report_start_failure(ctx, job_id, "no free job slot");
+        return -1;
+    }
+
     char exec_source_path[MAX_PATH_LEN] = {0};
 
     if (is_path) {
@@ -152,9 +173,6 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 }
             }
             int evicted = worker_cache_evict_lru(bin_size, dispatch->binary_hash, in_use_hashes, in_use_count);
-            if (evicted > 0 && ctx->sock_fd >= 0) {
-                worker_cache_send_report(ctx->sock_fd, ctx->id);
-            }
 
             /* save uploaded binary into local worker cache so future runs reuse it */
             if (worker_cache_store(dispatch->binary_name, dispatch->binary_hash, bin_data, bin_size,
@@ -164,7 +182,13 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
                 snprintf(exec_source_path, sizeof(exec_source_path), "%s", cached);
             } else {
                 log_line(tag, "Error: Failed to store received binary in cache for Job %d", job_id);
+                report_start_failure(ctx, job_id, "cannot write the binary cache");
                 return -1;
+            }
+
+            /* report only now, so the list includes the program that was just stored */
+            if (evicted > 0 && ctx->sock_fd >= 0) {
+                worker_cache_send_report(ctx->sock_fd, ctx->id);
             }
         } else if (dispatch->is_cached) {
             /* scheduler expected binary in our cache: verify on disk */
@@ -229,7 +253,21 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     }
 
     log_line(tag, "Job %d ASSIGNED, forking...", job_id);
-    claim_job_directory(job_id);
+
+    /* keep the sandbox when it already holds the restored checkpoint, else start clean */
+    int restored_cp_num = 0;
+    if (jm->prepared_job_id == job_id) {
+        restored_cp_num = jm->prepared_cp_num;
+        jm->prepared_job_id = 0;
+    } else {
+        claim_job_directory(job_id);
+    }
+
+    /* snapshot pre-loaded checkpoint mtime before forking, so only the job's own writes count */
+    char init_state[1024];
+    snprintf(init_state, sizeof(init_state), OSN_JOB_DIR_FMT "/checkpoint/state", job_id);
+    struct stat init_st;
+    bool had_state = (stat(init_state, &init_st) == 0);
 
     char bin_path[MAX_PATH_LEN];
     strncpy(bin_path, dispatch->binary_name, sizeof(bin_path) - 1);
@@ -239,6 +277,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     pid_t pid = fork();
     if (pid < 0) {
         log_line(tag, "Error: fork() failed for Job %d: %s", job_id, strerror(errno));
+        report_start_failure(ctx, job_id, "fork failed");
         return -1;
     }
 
@@ -269,6 +308,13 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
             _exit(1);
         }
 
+        /* ignored signals survive exec, so give the job the default SIGPIPE back */
+        signal(SIGPIPE, SIG_DFL);
+#if defined(__linux__)
+        /* die with the worker; set after setuid, which would clear it */
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+
         /* execute the local sandbox copy ('./<name>') rather than original cache/client path */
         if (!is_path) {
             char name_copy[512];
@@ -288,7 +334,10 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
         _exit(127);
     }
 
-    /* parent: initialize tracking slot for running child */
+    /* parent: also set the group here so an immediate kill(-pid) cannot race the child */
+    setpgid(pid, pid);
+
+    /* initialize tracking slot for running child */
     ActiveJob *aj = &jm->jobs[slot];
     memset(aj, 0, sizeof(*aj));
     aj->job_id = job_id;
@@ -299,7 +348,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->cores = cores;
     aj->ram_mb = ram_mb;
     aj->time_limit_sec = time_sec;
-    aj->start_time = time(NULL);
+    aj->start_ms = worker_get_time_ms();
     aj->is_running = true;
     aj->killed_by_watchdog = false;
     aj->killed_by_memory = false;
@@ -308,13 +357,10 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->last_tail_ms = worker_get_time_ms();
     aj->last_cp_check_ms = worker_get_time_ms();
 
-    /* snapshot pre-loaded checkpoint mtime so watcher won't re-upload restored state unchanged */
-    char init_state[1024];
-    snprintf(init_state, sizeof(init_state), "/tmp/osn_job_%d/checkpoint/state", job_id);
-    struct stat init_st;
-    if (stat(init_state, &init_st) == 0) {
+    aj->latest_checkpoint_num = restored_cp_num;
+    if (had_state) {
         aj->last_cp_mtime = init_st.st_mtime;
-        aj->last_cp_mtime_nsec = init_st.st_mtim.tv_nsec;
+        aj->last_cp_mtime_nsec = OSN_MTIME_NSEC(init_st);
         aj->last_cp_size = init_st.st_size;
     }
     jm->count++;
@@ -345,6 +391,9 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
             int status = 0;
             waitpid(aj->pid, &status, 0);
 
+            /* sec 10: a preempted job resumes from whatever it last wrote */
+            job_manager_check_checkpoint_for_job(aj, ctx, true);
+
             /* stream any final bytes written before SIGKILL */
             job_manager_stream_output_for_job(aj, ctx);
 
@@ -367,11 +416,13 @@ int job_manager_cancel_job(JobManager *jm, WorkerContext *ctx, int job_id) {
 
             aj->is_running = false;
             jm->count--;
+            job_manager_send_stopped(ctx, job_id, aj->peak_ram_mb);
             return 0;
         }
     }
 
     log_line(tag, "Cannot cancel Job %d: job not found or not running.", job_id);
+    job_manager_send_stopped(ctx, job_id, 0);
     return -1;
 }
 
@@ -382,7 +433,7 @@ int job_manager_kill_job(JobManager *jm, WorkerContext *ctx, int job_id) {
 
 /* enforce wall-clock limits, non-blocking reap finished jobs, decode signals, and notify scheduler */
 void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
-    time_t now = time(NULL);
+    uint64_t now_ms = worker_get_time_ms();
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
 
@@ -390,16 +441,26 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
         ActiveJob *aj = &jm->jobs[i];
         if (!aj->is_running) continue;
 
+        /* sec 14: still alive 2s after SIGTERM -> SIGKILL */
+        if (aj->migrating && now_ms >= aj->kill_deadline_ms) {
+            log_line(tag, "Job %d did not exit within 2 seconds of SIGTERM; sending SIGKILL...", aj->job_id);
+            kill(-aj->pid, SIGKILL);
+            kill(aj->pid, SIGKILL);
+            aj->kill_deadline_ms = UINT64_MAX;
+        }
+
         /* sec 5a: wall-clock watchdog (catches sleep/IO-bound jobs that RLIMIT_CPU misses) */
-        if (aj->time_limit_sec > 0 && (now - aj->start_time >= aj->time_limit_sec) && !aj->killed_by_watchdog) {
+        if (aj->time_limit_sec > 0 && !aj->migrating && !aj->killed_by_watchdog &&
+            now_ms - aj->start_ms >= (uint64_t)aj->time_limit_sec * 1000ULL) {
             log_line(tag, "Job %d wall-clock timeout exceeded (%ds limit). Sending SIGKILL...",
                      aj->job_id, aj->time_limit_sec);
             aj->killed_by_watchdog = true;
+            kill(-aj->pid, SIGKILL);
             kill(aj->pid, SIGKILL);
         }
 
         /* sec 5a: RSS memory watchdog so jobs exceeding -ram fail with Memory limit exceeded */
-        if (aj->ram_mb > 0 && !aj->killed_by_memory && !aj->killed_by_watchdog && !aj->cancelled) {
+        if (aj->ram_mb > 0 && !aj->killed_by_memory && !aj->killed_by_watchdog && !aj->cancelled && !aj->migrating) {
             JobTelemetry telem;
             if (read_process_telemetry(aj->pid, &telem) == 0) {
                 aj->last_telemetry = telem;
@@ -418,8 +479,33 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
 
         /* poll waitpid(WNOHANG) to reap child immediately when it exits */
         int status = 0;
-        pid_t res = waitpid(aj->pid, &status, WNOHANG);
+        struct rusage usage;
+        pid_t res = wait4(aj->pid, &status, WNOHANG, &usage);
         if (res == aj->pid) {
+            /* leftover children in the job's process group must not outlive the job */
+            kill(-aj->pid, SIGKILL);
+
+            /* a job too short to be sampled still gets a peak figure from the kernel */
+            if (aj->peak_ram_mb == 0) {
+#if defined(__APPLE__)
+                aj->peak_ram_mb = (uint32_t)(usage.ru_maxrss / (1024 * 1024));
+#else
+                aj->peak_ram_mb = (uint32_t)(usage.ru_maxrss / 1024);
+#endif
+            }
+
+            /* sec 14: migrated job: send the final checkpoint and output, then confirm */
+            if (aj->migrating) {
+                job_manager_check_checkpoint_for_job(aj, ctx, true);
+                job_manager_stream_output_for_job(aj, ctx);
+                cleanup_job_directory(aj->job_id);
+                aj->is_running = false;
+                jm->count--;
+                job_manager_send_stopped(ctx, aj->job_id, aj->peak_ram_mb);
+                log_line(tag, "Job %d stopped for migration and cleaned up.", aj->job_id);
+                continue;
+            }
+
             /* flush any remaining stdout/stderr before emitting terminal status */
             job_manager_stream_output_for_job(aj, ctx);
 

@@ -8,6 +8,9 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <poll.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <ifaddrs.h>
@@ -77,8 +80,30 @@ int send_msg(int fd, uint16_t msg_type, uint16_t status, const void *payload, ui
     return send_all(fd, payload, payload_len);
 }
 
+/* receive len bytes in pieces, running tick() between them so heartbeats keep flowing */
+static int recv_all_tick(int fd, char *buf, size_t len, void (*tick)(void *), void *arg) {
+    if (!tick) return recv_all(fd, buf, len);
+    size_t got = 0;
+    while (got < len) {
+        tick(arg);
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 200);
+        if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+        if (pr < 0) return -1;
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return (n == 0) ? 0 : -1;
+        got += (size_t)n;
+    }
+    return (int)got;
+}
+
 /* read one MsgHeader frame and allocate null-terminated payload buffer if payload_out is non-NULL */
 int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
+    return recv_msg_tick(fd, hdr_out, payload_out, NULL, NULL);
+}
+
+int recv_msg_tick(int fd, MsgHeader *hdr_out, void **payload_out, void (*tick)(void *), void *arg) {
     MsgHeader hdr;
     int res = recv_all(fd, &hdr, sizeof(hdr));
     if (res <= 0) {
@@ -91,7 +116,7 @@ int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
     hdr.status = ntohs(hdr.status);
     hdr.payload_len = ntohl(hdr.payload_len);
 
-    if (hdr.magic != PROTO_MAGIC) {
+    if (hdr.magic != PROTO_MAGIC || hdr.payload_len > OSN_MAX_PAYLOAD) {
         return -1;
     }
 
@@ -106,7 +131,7 @@ int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
             if (!buf) {
                 return -1;
             }
-            if (recv_all(fd, buf, hdr.payload_len) <= 0) {
+            if (recv_all_tick(fd, buf, hdr.payload_len, tick, arg) <= 0) {
                 free(buf);
                 return -1;
             }
@@ -130,18 +155,42 @@ int recv_msg(int fd, MsgHeader *hdr_out, void **payload_out) {
     return 1;
 }
 
-/* bind and listen on INADDR_ANY:port with SO_REUSEADDR / SO_REUSEPORT */
+/* close-on-exec so forked jobs never inherit our sockets */
+void set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+/* probe an idle peer after 5s, give up after roughly 10s of silence */
+void enable_tcp_keepalive(int fd) {
+    int on = 1, idle = 5, interval = 2, count = 3;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#if defined(TCP_KEEPIDLE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+#if defined(TCP_USER_TIMEOUT)
+    /* linux: also fail when data we sent stays unacknowledged for 10s */
+    unsigned int user_timeout_ms = 10000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+#endif
+}
+
+/* bind and listen on INADDR_ANY:port. no SO_REUSEPORT here: a second scheduler must fail loudly */
 int create_tcp_listener(int port, int backlog) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
     }
+    set_cloexec(fd);
 
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -162,27 +211,37 @@ int create_tcp_listener(int port, int backlog) {
     return fd;
 }
 
-/* open a blocking TCP client connection to ip:port */
+/* open a blocking TCP client connection to ip:port (numeric address or hostname) */
 int connect_tcp(const char *ip, int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    if (getaddrinfo(ip, port_str, &hints, &res) != 0 || !res) {
+        errno = EHOSTUNREACH;
+        return -1;
+    }
+
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
+        freeaddrinfo(res);
         return -1;
     }
+    set_cloexec(fd);
+    enable_tcp_keepalive(fd);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) {
+    if (connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        int saved = errno;
         close(fd);
+        freeaddrinfo(res);
+        errno = saved;
         return -1;
     }
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
-    }
-
+    freeaddrinfo(res);
     return fd;
 }
 
@@ -212,6 +271,7 @@ int set_socket_nonblocking(int fd, bool nonblock) {
 int create_udp_broadcast_socket(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
+    set_cloexec(fd);
 
     int opt = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt)) < 0) {
@@ -225,6 +285,7 @@ int create_udp_broadcast_socket(void) {
 int create_udp_listener(int port) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
+    set_cloexec(fd);
 
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));

@@ -1,4 +1,5 @@
 #include "sandbox.h"
+#include "common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <pwd.h>
+#include <grp.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/resource.h>
@@ -53,13 +55,12 @@ int setup_job_checkpoint_dir(int job_id) {
         return -1;
     }
 
-    /* create checkpoint subdir with open permissions so job can write state cleanly */
+    /* create checkpoint subdir, owned by the job user so only the job can write state */
     char cp_dir[512];
     snprintf(cp_dir, sizeof(cp_dir), "%s/checkpoint", job_dir);
-    if (mkdir(cp_dir, 0777) < 0 && errno != EEXIST) {
+    if (mkdir(cp_dir, 0755) < 0 && errno != EEXIST) {
         return -1;
     }
-    chmod(cp_dir, 0777);
 
     /* if running as root, hand ownership of folder and any pre-loaded state file to nobody */
     if (geteuid() == 0) {
@@ -134,12 +135,13 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
     }
 
     /* sec 5b: redirect stdout and stderr (append keeps prior logs intact after migration) */
-    int out_fd = open("output.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (out_fd >= 0) {
-        dup2(out_fd, STDOUT_FILENO);
-        dup2(out_fd, STDERR_FILENO);
-        close(out_fd);
+    int out_fd = open("output.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (out_fd < 0) {
+        return -1; /* never let job output reach the worker's terminal */
     }
+    dup2(out_fd, STDOUT_FILENO);
+    dup2(out_fd, STDERR_FILENO);
+    close(out_fd);
 
     /* transfer ownership of job folder, log, and binary copies to nobody while still root */
     bool is_root = (geteuid() == 0);
@@ -175,6 +177,10 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
             return -1;
         }
 
+        /* drop root's supplementary groups too, otherwise the job keeps group root */
+        if (setgroups(0, NULL) != 0) {
+            return -1;
+        }
         if (setgid(pw->pw_gid) != 0) {
             return -1;
         }
@@ -194,10 +200,10 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
         setrlimit(RLIMIT_CPU, &rl_cpu);
     }
 
-    /* sec 5a step 4: cap virtual address space with headroom so RSS telemetry catches leaks cleanly */
+    /* sec 5a step 4: cap virtual address space (-ram plus slack, the RSS watchdog enforces -ram) */
     if (ram_mb > 0) {
         struct rlimit rl_as;
-        rlim_t ram_bytes = ((rlim_t)ram_mb + 64ULL) * 1024ULL * 1024ULL;
+        rlim_t ram_bytes = ((rlim_t)ram_mb + AS_HEADROOM_MB) * 1024ULL * 1024ULL;
         rl_as.rlim_cur = ram_bytes;
         rl_as.rlim_max = ram_bytes;
         setrlimit(RLIMIT_AS, &rl_as);

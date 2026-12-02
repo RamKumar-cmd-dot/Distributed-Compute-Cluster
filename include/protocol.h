@@ -6,6 +6,9 @@
 
 #define PROTO_MAGIC 0x4F534E31  /* ASCII "OSN1" */
 
+/* largest frame either side accepts, so a bogus header cannot exhaust or overflow memory */
+#define OSN_MAX_PAYLOAD (256u * 1024u * 1024u)
+
 /* wire protocol status codes */
 typedef enum {
     STATUS_OK = 0,
@@ -44,6 +47,8 @@ typedef enum {
     MSG_CRON_CANCEL_REQ,
     MSG_CRON_CANCEL_RESP,
     MSG_EVENT_PUSH,
+    MSG_LOGS_UNSUB_REQ,         /* ctrl+c out of logs -f */
+    MSG_LOGS_UNSUB_ACK,
 
     /* worker <-> scheduler */
     MSG_WORKER_REGISTER_REQ = 300,
@@ -57,7 +62,9 @@ typedef enum {
     MSG_WORKER_CACHE_MISS,
     MSG_WORKER_JOB_KILL,
     MSG_WORKER_JOB_MIGRATE_CMD,
-    MSG_WORKER_CHECKPOINT_DATA
+    MSG_WORKER_CHECKPOINT_DATA,
+    MSG_WORKER_JOB_STOPPED,     /* kill/migrate finished and last checkpoint already sent */
+    MSG_WORKER_DRAIN_ACK        /* no more dispatches will follow */
 } MsgType;
 
 /* 12-byte wire frame header */
@@ -126,6 +133,7 @@ typedef struct {
     int num_dependencies;
     int depends_on[MAX_DEPENDENCIES];
     int cron_interval_sec;      /* 0 for regular one-shot job */
+    char client_cwd[MAX_PATH_LEN]; /* relative binary paths are looked up here first */
 } __attribute__((packed)) JobSubmitReqPayload;
 
 typedef struct {
@@ -222,6 +230,12 @@ typedef struct {
 typedef struct {
     int job_id;
 } __attribute__((packed)) JobKillPayload;
+
+/* worker confirms a killed or migrated job is gone */
+typedef struct {
+    int job_id;
+    uint32_t peak_ram_mb;
+} __attribute__((packed)) JobStoppedPayload;
 
 /* trigger SIGTERM->SIGKILL migration on worker */
 typedef struct {

@@ -1,7 +1,8 @@
 #include "sched_internal.h"
 #include <stdlib.h>
+#include <string.h>
 
-/* sec 10: rank candidate victims: lowest priority first (3 before 2 before 1), then most recently submitted */
+/* sec 10: rank candidate victims: lowest priority first (3 before 2), then most recently submitted */
 static int victim_compare(const void *a, const void *b) {
     const JobInfo *j1 = *(const JobInfo * const *)a;
     const JobInfo *j2 = *(const JobInfo * const *)b;
@@ -17,12 +18,15 @@ static int victim_compare(const void *a, const void *b) {
     return j2->id - j1->id;
 }
 
-/* rank target workers for preemption: cached binary -> lower CPU load -> fewer jobs left -> lower ID */
+/* rank target workers: fewest kills -> cached binary -> lower CPU load -> fewer jobs left -> lower ID */
 static bool preemption_worker_is_better(const SchedulerContext *ctx,
                                         const WorkerInfo *a, const WorkerInfo *b,
                                         const char *binary_hash,
-                                        int a_remaining_jobs, int b_remaining_jobs) {
-    /* (a) prefer worker that already has the P1 binary cached */
+                                        int a_victims, int b_victims) {
+    /* (a) kill as little work as possible */
+    if (a_victims != b_victims) return a_victims < b_victims;
+
+    /* (b) prefer worker that already has the P1 binary cached */
     bool a_cached = (binary_hash && binary_hash[0] != '\0') &&
                     scheduler_worker_has_cached_hash(ctx, a->id, binary_hash);
     bool b_cached = (binary_hash && binary_hash[0] != '\0') &&
@@ -30,16 +34,66 @@ static bool preemption_worker_is_better(const SchedulerContext *ctx,
     if (a_cached && !b_cached) return true;
     if (!a_cached && b_cached) return false;
 
-    /* (b) prefer lower CPU load */
+    /* (c) prefer lower CPU load */
     if (a->cpu_load < b->cpu_load) return true;
     if (a->cpu_load > b->cpu_load) return false;
 
-    /* (c) prefer leaving fewer jobs still running on that worker */
-    if (a_remaining_jobs < b_remaining_jobs) return true;
-    if (a_remaining_jobs > b_remaining_jobs) return false;
+    /* (d) prefer leaving fewer jobs still running on that worker */
+    int a_left = a->running_jobs - a_victims;
+    int b_left = b->running_jobs - b_victims;
+    if (a_left != b_left) return a_left < b_left;
 
-    /* (d) deterministic lower worker ID tiebreaker */
+    /* (e) deterministic lower worker ID tiebreaker */
     return a->id < b->id;
+}
+
+static bool fits(const JobInfo *p1, int cores, int ram, int gpu) {
+    return cores >= p1->cores_req && ram >= p1->ram_req_mb && gpu >= p1->gpu_req;
+}
+
+/* choose the smallest set of preemptible jobs on wi that makes room, returns its size or 0 */
+static int select_victims(const SchedulerContext *ctx, const JobInfo *p1_job,
+                          const WorkerInfo *wi, const JobInfo **chosen) {
+    /* collect running preemptible jobs on this worker */
+    const JobInfo *candidates[MAX_JOB_QUEUE];
+    int num_candidates = 0;
+    for (int q = 0; q < ctx->queue_count && num_candidates < MAX_JOB_QUEUE; q++) {
+        const JobInfo *cand = &ctx->queue[q];
+        /* only strictly lower priority, otherwise two jobs could evict each other forever */
+        if (cand->state == JOB_STATE_RUNNING && cand->assigned_worker_id == wi->id &&
+            cand->is_preemptible && !cand->migrating && cand->prio > p1_job->prio) {
+            candidates[num_candidates++] = cand;
+        }
+    }
+    if (num_candidates == 0) return 0;
+
+    /* sort victims lowest-priority-first / newest-first */
+    qsort(candidates, num_candidates, sizeof(const JobInfo *), victim_compare);
+
+    /* take victims in that order until the P1 job fits */
+    int cores = wi->cores_free, ram = wi->ram_free_mb, gpu = wi->gpu_free;
+    int n = 0;
+    while (n < num_candidates && !fits(p1_job, cores, ram, gpu)) {
+        cores += candidates[n]->cores_req;
+        ram += candidates[n]->ram_req_mb;
+        gpu += candidates[n]->gpu_req;
+        chosen[n] = candidates[n];
+        n++;
+    }
+    if (!fits(p1_job, cores, ram, gpu)) return 0;
+
+    /* "no more than needed": spare any earlier pick whose resources turn out to be surplus */
+    for (int k = n - 2; k >= 0; k--) {
+        const JobInfo *v = chosen[k];
+        if (fits(p1_job, cores - v->cores_req, ram - v->ram_req_mb, gpu - v->gpu_req)) {
+            cores -= v->cores_req;
+            ram -= v->ram_req_mb;
+            gpu -= v->gpu_req;
+            memmove(&chosen[k], &chosen[k + 1], (size_t)(n - k - 1) * sizeof(chosen[0]));
+            n--;
+        }
+    }
+    return n;
 }
 
 /* sec 10: pick a worker and minimal preemptible victim subset to make room for an unplaceable P1 job */
@@ -53,90 +107,37 @@ int scheduler_find_preemption_candidate(const SchedulerContext *ctx,
     /* pass 0 avoids migrating back onto origin worker; pass 1 falls back if nowhere else can host it */
     for (int allow_migrated_origin = 0; allow_migrated_origin <= (p1_job->migrated_from_worker_id > 0 ? 1 : 0); allow_migrated_origin++) {
         WorkerInfo *best_worker = NULL;
-        int best_victims[MAX_JOB_QUEUE];
         int best_num_victims = 0;
-        int best_remaining_jobs = 0;
 
         for (int w = 0; w < ctx->num_workers; w++) {
             WorkerInfo *wi = (WorkerInfo *)&ctx->workers[w];
-            /* skip SUSPECTED, DEAD, DRAINING workers */
-            if (wi->state != WORKER_STATE_ALIVE) continue;
+            /* skip SUSPECTED, DEAD, DRAINING and disconnected workers */
+            if (wi->state != WORKER_STATE_ALIVE || wi->sock_fd < 0) continue;
             if (!allow_migrated_origin && p1_job->migrated_from_worker_id > 0 &&
                 wi->id == p1_job->migrated_from_worker_id) {
                 continue;
             }
 
             /* worker's total hardware must fit P1 job even after preempting victims */
-            if (wi->cores_total < p1_job->cores_req ||
-                wi->ram_total_mb < p1_job->ram_req_mb ||
-                wi->gpu_total < p1_job->gpu_req) {
-                continue;
-            }
+            if (!fits(p1_job, wi->cores_total, wi->ram_total_mb, wi->gpu_total)) continue;
 
-            /* collect all currently running preemptible jobs on worker wi */
-            const JobInfo *candidates[MAX_JOB_QUEUE];
-            int num_candidates = 0;
-            for (int q = 0; q < ctx->queue_count; q++) {
-                const JobInfo *cand = &ctx->queue[q];
-                if (cand->state == JOB_STATE_RUNNING &&
-                    cand->assigned_worker_id == wi->id &&
-                    cand->is_preemptible) {
-                    candidates[num_candidates++] = cand;
-                }
-            }
+            const JobInfo *chosen[MAX_JOB_QUEUE];
+            int n = select_victims(ctx, p1_job, wi, chosen);
+            if (n == 0) continue;
 
-            if (num_candidates == 0) continue;
-
-            /* sort victims lowest-priority-first / newest-first */
-            qsort(candidates, num_candidates, sizeof(const JobInfo *), victim_compare);
-
-            /* greedily accumulate victims until freed cores/RAM/GPU cover P1 requirements */
-            int cur_cores = wi->cores_free;
-            int cur_ram = wi->ram_free_mb;
-            int cur_gpu = wi->gpu_free;
-
-            int w_victims[MAX_JOB_QUEUE];
-            int w_num_victims = 0;
-
-            for (int c = 0; c < num_candidates; c++) {
-                if (cur_cores >= p1_job->cores_req &&
-                    cur_ram >= p1_job->ram_req_mb &&
-                    cur_gpu >= p1_job->gpu_req) {
-                    break;
-                }
-                const JobInfo *cand = candidates[c];
-                int cand_idx = (int)(cand - ctx->queue);
-                w_victims[w_num_victims++] = cand_idx;
-                cur_cores += cand->cores_req;
-                cur_ram += cand->ram_req_mb;
-                cur_gpu += cand->gpu_req;
-            }
-
-            /* keep this worker if the selected victims free enough resources and beat our current best */
-            if (cur_cores >= p1_job->cores_req &&
-                cur_ram >= p1_job->ram_req_mb &&
-                cur_gpu >= p1_job->gpu_req &&
-                w_num_victims > 0) {
-                int w_remaining_jobs = wi->running_jobs - w_num_victims;
-                if (!best_worker || preemption_worker_is_better(ctx, wi, best_worker,
-                                                                p1_job->binary_hash,
-                                                                w_remaining_jobs, best_remaining_jobs)) {
-                    best_worker = wi;
-                    best_num_victims = w_num_victims;
-                    best_remaining_jobs = w_remaining_jobs;
-                    for (int v = 0; v < w_num_victims; v++) {
-                        best_victims[v] = w_victims[v];
-                    }
+            if (!best_worker || preemption_worker_is_better(ctx, wi, best_worker, p1_job->binary_hash,
+                                                            n, best_num_victims)) {
+                best_worker = wi;
+                best_num_victims = n;
+                for (int v = 0; v < n; v++) {
+                    out_victims[v] = (int)(chosen[v] - ctx->queue);
                 }
             }
         }
 
-        if (best_worker && best_num_victims > 0) {
+        if (best_worker) {
             *out_worker = best_worker;
             *out_num_victims = best_num_victims;
-            for (int v = 0; v < best_num_victims; v++) {
-                out_victims[v] = best_victims[v];
-            }
             return 1;
         }
     }

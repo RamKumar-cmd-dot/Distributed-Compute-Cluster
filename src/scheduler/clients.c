@@ -1,23 +1,12 @@
 #include "sched_internal.h"
 #include "socket_helper.h"
+#include <stdio.h>
 #include <string.h>
 #include <arpa/inet.h>
 
 /* check that username is non-empty (1..31 chars) and uses only safe identifier chars */
 bool scheduler_validate_username(const char *name) {
-    if (!name) return false;
-    size_t len = strlen(name);
-    if (len < 1 || len > 31) return false;
-    for (size_t i = 0; i < len; i++) {
-        char c = name[i];
-        if (!((c >= 'a' && c <= 'z') ||
-              (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') ||
-              c == '_' || c == '-' || c == '.')) {
-            return false;
-        }
-    }
-    return true;
+    return osn_valid_username(name);
 }
 
 /* sec 3: register connected client session (same username twice is fine, keyed by sock_fd) */
@@ -44,6 +33,12 @@ int scheduler_add_client(SchedulerContext *ctx, int sock_fd, const char *usernam
     ctx->clients[slot].active = true;
     ctx->clients[slot].connected_at = time(NULL);
     ctx->num_clients++;
+
+    /* queue the login reply while still locked so no event can overtake it */
+    LoginRespPayload lresp;
+    memset(&lresp, 0, sizeof(lresp));
+    snprintf(lresp.message, sizeof(lresp.message), "Welcome %s", username);
+    scheduler_conn_send(sock_fd, MSG_CLIENT_LOGIN_RESP, STATUS_OK, &lresp, sizeof(lresp));
 
     pthread_mutex_unlock(&ctx->clients_lock);
     return slot;
@@ -76,7 +71,7 @@ void scheduler_broadcast_event(SchedulerContext *ctx, int job_id, const char *ev
     pthread_mutex_lock(&ctx->clients_lock);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (ctx->clients[i].active) {
-            send_msg(ctx->clients[i].sock_fd, MSG_EVENT_PUSH, STATUS_OK, &payload, sizeof(payload));
+            scheduler_conn_send(ctx->clients[i].sock_fd, MSG_EVENT_PUSH, STATUS_OK, &payload, sizeof(payload));
         }
     }
     pthread_mutex_unlock(&ctx->clients_lock);
@@ -98,7 +93,7 @@ void scheduler_broadcast_event_to_user(SchedulerContext *ctx, const char *userna
     pthread_mutex_lock(&ctx->clients_lock);
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (ctx->clients[i].active && strcmp(ctx->clients[i].username, username) == 0) {
-            send_msg(ctx->clients[i].sock_fd, MSG_EVENT_PUSH, STATUS_OK, &payload, sizeof(payload));
+            scheduler_conn_send(ctx->clients[i].sock_fd, MSG_EVENT_PUSH, STATUS_OK, &payload, sizeof(payload));
         }
     }
     pthread_mutex_unlock(&ctx->clients_lock);

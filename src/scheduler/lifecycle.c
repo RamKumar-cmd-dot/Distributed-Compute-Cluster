@@ -33,14 +33,10 @@ int scheduler_init(SchedulerContext *ctx, int tcp_port, SchedAlgo algo, int disc
     pthread_cond_init(&ctx->conn_threads_cond, NULL);
     ctx->active_conn_threads = 0;
 
-    /* clear dynamic storage pointers (logs, worker cache lists, checkpoints) */
-    memset(ctx->job_logs, 0, sizeof(ctx->job_logs));
-    memset(ctx->job_log_lens, 0, sizeof(ctx->job_log_lens));
-    memset(ctx->log_subscribers, 0, sizeof(ctx->log_subscribers));
-    ctx->num_log_subscribers = 0;
-    memset(ctx->worker_caches, 0, sizeof(ctx->worker_caches));
-    memset(ctx->job_checkpoints, 0, sizeof(ctx->job_checkpoints));
-    memset(ctx->job_checkpoint_sizes, 0, sizeof(ctx->job_checkpoint_sizes));
+    /* job table starts at one full queue and grows; logs and checkpoints grow on demand */
+    ctx->queue_cap = MAX_JOB_QUEUE;
+    ctx->queue = calloc((size_t)ctx->queue_cap, sizeof(JobInfo));
+    if (!ctx->queue) return -1;
 
     return 0;
 }
@@ -91,28 +87,8 @@ void scheduler_stop(SchedulerContext *ctx) {
         ctx->listen_fd = -1;
     }
 
-    /* close all connected client sockets so client session threads wake up and exit */
-    pthread_mutex_lock(&ctx->clients_lock);
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (ctx->clients[i].active && ctx->clients[i].sock_fd >= 0) {
-            shutdown(ctx->clients[i].sock_fd, SHUT_RDWR);
-            close(ctx->clients[i].sock_fd);
-            ctx->clients[i].sock_fd = -1;
-            ctx->clients[i].active = false;
-        }
-    }
-    pthread_mutex_unlock(&ctx->clients_lock);
-
-    /* close all connected worker sockets so worker session threads wake up and exit */
-    pthread_mutex_lock(&ctx->workers_lock);
-    for (int i = 0; i < ctx->num_workers; i++) {
-        if (ctx->workers[i].sock_fd >= 0) {
-            shutdown(ctx->workers[i].sock_fd, SHUT_RDWR);
-            close(ctx->workers[i].sock_fd);
-            ctx->workers[i].sock_fd = -1;
-        }
-    }
-    pthread_mutex_unlock(&ctx->workers_lock);
+    /* shut every connection so session threads wake up, they close their own sockets */
+    scheduler_conn_shutdown_all();
 
     /* wake engine thread and wait for both core threads to return */
     pthread_mutex_lock(&ctx->queue_lock);
@@ -133,6 +109,7 @@ void scheduler_stop(SchedulerContext *ctx) {
 /* free all heap-allocated logs, cache indices, checkpoints, and destroy synchronization primitives */
 void scheduler_destroy(SchedulerContext *ctx) {
     if (!ctx) return;
+    scheduler_blob_collect(ctx);
     pthread_mutex_destroy(&ctx->workers_lock);
     pthread_mutex_destroy(&ctx->clients_lock);
     pthread_mutex_destroy(&ctx->queue_lock);
@@ -142,12 +119,14 @@ void scheduler_destroy(SchedulerContext *ctx) {
 
     /* release per-job output ring buffers */
     pthread_mutex_lock(&ctx->logs_lock);
-    for (int i = 0; i < MAX_JOB_QUEUE; i++) {
-        if (ctx->job_logs[i]) {
-            free(ctx->job_logs[i]);
-            ctx->job_logs[i] = NULL;
-        }
+    for (int i = 0; i < ctx->logs_cap; i++) {
+        free(ctx->job_logs[i]);
     }
+    free(ctx->job_logs);
+    free(ctx->job_log_lens);
+    ctx->job_logs = NULL;
+    ctx->job_log_lens = NULL;
+    ctx->logs_cap = 0;
     pthread_mutex_unlock(&ctx->logs_lock);
     pthread_mutex_destroy(&ctx->logs_lock);
 
@@ -159,13 +138,20 @@ void scheduler_destroy(SchedulerContext *ctx) {
         }
     }
 
-    /* release in-memory job checkpoint snapshots */
-    pthread_mutex_lock(&ctx->queue_lock);
-    for (int i = 0; i < MAX_JOB_QUEUE; i++) {
-        if (ctx->job_checkpoints[i]) {
-            free(ctx->job_checkpoints[i]);
-            ctx->job_checkpoints[i] = NULL;
-        }
+    /* release checkpoint snapshots and the job table */
+    for (int i = 0; i < ctx->checkpoints_cap; i++) {
+        free(ctx->job_checkpoints[i]);
     }
-    pthread_mutex_unlock(&ctx->queue_lock);
+    free(ctx->job_checkpoints);
+    free(ctx->job_checkpoint_sizes);
+    ctx->job_checkpoints = NULL;
+    ctx->job_checkpoint_sizes = NULL;
+    ctx->checkpoints_cap = 0;
+
+    for (int i = 0; i < ctx->queue_count; i++) {
+        free(ctx->queue[i].depends_on);
+    }
+    free(ctx->queue);
+    ctx->queue = NULL;
+    ctx->queue_count = 0;
 }

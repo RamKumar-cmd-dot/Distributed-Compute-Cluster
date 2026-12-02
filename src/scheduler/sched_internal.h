@@ -14,9 +14,39 @@ void *scheduler_listener_thread_fn(void *arg);
 void scheduler_handle_worker_session(SchedulerContext *ctx, int worker_id, int sock_fd);
 void scheduler_handle_client_session(SchedulerContext *ctx, const char *username, int sock_fd);
 
+/* sec 4a: per-connection send queues (conn.c), none of these ever block on the network */
+typedef struct BinBlob {
+    char hash[MAX_HASH_LEN];
+    char *data;
+    uint32_t size;
+    int refs;
+    struct BinBlob *next;
+} BinBlob;
+
+int scheduler_conn_open(int fd);
+void scheduler_conn_send(int fd, uint16_t type, uint16_t status, const void *payload, uint32_t len);
+void scheduler_conn_send_log(int fd, const void *payload, uint32_t len);
+void scheduler_conn_send_dispatch(int fd, const JobDispatchPayload *dp, BinBlob *blob,
+                                  const void *cp, uint32_t cp_len);
+void scheduler_conn_shutdown(int fd);
+void scheduler_conn_close(int fd);
+void scheduler_conn_shutdown_all(void);
+
+/* sec 13: in-memory program snapshots (binaries.c) */
+BinBlob *scheduler_blob_load(const char *command, char *base_dir);
+BinBlob *scheduler_blob_get(const char *hash);
+void scheduler_blob_release(BinBlob *b);
+void scheduler_blob_collect(SchedulerContext *ctx);
+
+/* job table helpers (queue.c), caller holds queue_lock */
+JobInfo *scheduler_new_job(SchedulerContext *ctx);
+int scheduler_pending_count(const SchedulerContext *ctx);
+void scheduler_requeue_job(JobInfo *job);
+bool scheduler_job_is_finished(JobState st);
+
 /* sec 8: dependency resolution & cascade transitions (dependencies.c) */
 int scheduler_resolve_job_deps(SchedulerContext *ctx, const JobSubmitReqPayload *req,
-                               int raw_deps_count, int *resolved_deps,
+                               int raw_deps_count, int **deps_out,
                                char *err_msg, size_t err_len);
 void scheduler_check_dependencies_on_job_transition(SchedulerContext *ctx, int finished_job_id, JobState new_state);
 
@@ -30,10 +60,19 @@ void scheduler_release_preemption_holds(SchedulerContext *ctx, int p1_job_id);
 
 /* sec 12: cron template submission helper (cron.c) */
 int scheduler_submit_cron_job(SchedulerContext *ctx, const JobSubmitReqPayload *req,
-                              const char *user, int group_id, int cron_interval,
-                              JobSubmitRespPayload *resp_out);
+                              const char *user, const char *binary_hash, int group_id,
+                              int cron_interval, JobSubmitRespPayload *resp_out);
 
-/* worker resource credit helper (workers.c) */
+/* worker helpers (workers.c) */
 void scheduler_credit_worker_resources(WorkerInfo *w, const JobInfo *job);
+void scheduler_notify_worker_owners(SchedulerContext *ctx, int worker_id, const char *text);
+void scheduler_apply_cache_report(SchedulerContext *ctx, int worker_id, const void *data, size_t len);
+
+/* sec 9/10/14: worker confirmed that a killed or migrated job is gone (job_control.c) */
+void scheduler_handle_job_stopped(SchedulerContext *ctx, int worker_id, int job_id, uint32_t peak_ram_mb);
+
+/* sec 6: live output (logs.c) */
+void scheduler_publish_job_output(SchedulerContext *ctx, int job_id, const char *chunk, uint32_t len);
+void scheduler_serve_logs(SchedulerContext *ctx, int sock_fd, int job_id, bool follow);
 
 #endif
