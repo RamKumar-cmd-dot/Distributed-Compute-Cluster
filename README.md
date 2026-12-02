@@ -4,24 +4,18 @@ A C-based compute cluster with a central scheduler, sandboxed workers, and an in
 
 ## Build
 
-Requires `gcc`, `make`, and `python3` (for the integration tests) on Linux/WSL.
+Requires `gcc` and `make` on Linux/WSL.
 
 ```bash
 make
 ```
 
-This builds `scheduler`, `worker`, `client`, and the sample job binaries inside `tests/`.
+This builds `scheduler`, `worker`, and `client`.
 
 To clean build artifacts:
 
 ```bash
 make clean
-```
-
-To run the full test suite:
-
-```bash
-make test
 ```
 
 ## Running

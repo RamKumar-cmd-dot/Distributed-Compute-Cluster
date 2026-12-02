@@ -7,34 +7,8 @@
 /cache/
 *.log
 
-# Test binaries
-/tests/hello
-/tests/infinite_loop
-/tests/sleeper
-/tests/memory_leak
-/tests/segfault
-/tests/divide_by_zero
-/tests/checkpoint_counter
-/tests/stream_printer
-/tests/sigterm_ignorer
-/tests/test_common_discovery_and_login
-/tests/test_scheduler_registration
-/tests/test_scheduler_queues
-/tests/test_scheduler_tiebreak_and_logs
-/tests/test_scheduler_heartbeats
-/tests/test_scheduler_fault_tolerance
-/tests/test_scheduler_fair_share
-/tests/test_scheduler_cache_aware
-/tests/test_scheduler_checkpoints
-/tests/test_scheduler_migration
-/tests/test_scheduler_preemption
-/tests/test_scheduler_cron
-/tests/test_worker_sandbox
-/tests/test_worker_output_tail
-/tests/test_worker_heartbeat_telemetry
-/tests/test_worker_crash_and_cancel
-/tests/test_worker_drain
-/tests/test_worker_cache
-/tests/test_worker_lru_cache
-/tests/test_worker_checkpoints
-/tests/test_worker_migration_timing
+# Local test suite & scratch dirs
+/tests/
+/sample_test/
+/cache_w1/
+/cache_w2/
