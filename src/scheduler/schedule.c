@@ -77,6 +77,10 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
                 int bonus = (int)(waited / AGING_INTERVAL_SEC);
                 int eff = ctx->queue[i].prio - bonus;
                 if (eff < 1) eff = 1;
+                if (eff < ctx->queue[i].effective_prio) {
+                    log_line("SCHEDULER", "Job %d aged: priority P%d -> P%d (waited %lds)",
+                             ctx->queue[i].id, ctx->queue[i].effective_prio, eff, (long)waited);
+                }
                 ctx->queue[i].effective_prio = eff;
             }
         }

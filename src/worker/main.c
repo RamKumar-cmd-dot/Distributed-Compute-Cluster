@@ -127,7 +127,7 @@ static void run_worker_loop(WorkerContext *ctx) {
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->id);
 
     struct pollfd pfd[2];
-    time_t last_heartbeat = time(NULL);
+    uint64_t last_heartbeat_ms = worker_get_time_ms();
     bool drain_notified = false;
     bool stdin_open = true;
 
@@ -244,9 +244,11 @@ static void run_worker_loop(WorkerContext *ctx) {
         job_manager_stream_output(&g_job_mgr, ctx);
         job_manager_check_checkpoints(&g_job_mgr, ctx);
 
-        /* sec 4c & 5d: emit periodic heartbeat with host CPU load and per-job telemetry */
-        time_t now = time(NULL);
-        if (now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC) {
+        /* sec 4c & 5d: pace heartbeats at 1500ms (< 2s) so 1s time(NULL) truncation + poll jitter never reach 3s */
+        uint64_t now_ms = worker_get_time_ms();
+        uint64_t hb_period_ms = (uint64_t)HEARTBEAT_INTERVAL_SEC * 1000ULL;
+        if (hb_period_ms > 500ULL) hb_period_ms -= 500ULL;
+        if (now_ms - last_heartbeat_ms >= hb_period_ms) {
             if (job_manager_send_heartbeat(&g_job_mgr, ctx) < 0) {
                 log_line(tag, "Failed to send heartbeat. Connection lost.");
                 close(ctx->sock_fd);
@@ -255,7 +257,10 @@ static void run_worker_loop(WorkerContext *ctx) {
                 kill_running_jobs_on_disconnect(&g_job_mgr);
                 break;
             }
-            last_heartbeat = now;
+            last_heartbeat_ms += hb_period_ms;
+            if (now_ms - last_heartbeat_ms >= hb_period_ms) {
+                last_heartbeat_ms = now_ms;
+            }
         }
     }
 }

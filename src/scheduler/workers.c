@@ -170,8 +170,9 @@ void scheduler_check_worker_heartbeats(SchedulerContext *ctx) {
         WorkerInfo *w = &ctx->workers[i];
         if (w->state == WORKER_STATE_DEAD) continue;
 
+        /* wait 1s grace past each 2s interval so integer time(NULL) rounding never flags healthy 2s heartbeats */
         time_t elapsed = now - w->last_heartbeat;
-        int missed = (int)(elapsed / HEARTBEAT_INTERVAL_SEC);
+        int missed = (elapsed > 0) ? (int)((elapsed - 1) / HEARTBEAT_INTERVAL_SEC) : 0;
         w->missed_heartbeats = missed;
 
         if (missed >= 3) {

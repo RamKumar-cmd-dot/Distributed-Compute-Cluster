@@ -29,6 +29,7 @@ typedef struct {
     time_t start_time;
     bool is_running;
     bool killed_by_watchdog;
+    bool killed_by_memory;
     bool cancelled;            /* marked when killed via cancel */
     off_t log_offset;          /* bytes already sent from output.log */
     uint64_t last_tail_ms;
@@ -59,6 +60,7 @@ void job_manager_stream_output(JobManager *jm, WorkerContext *ctx);
 void job_manager_stream_output_for_job(ActiveJob *aj, WorkerContext *ctx);
 int job_manager_send_heartbeat(JobManager *jm, WorkerContext *ctx);
 int job_manager_active_count(JobManager *jm);
+void claim_job_directory(int job_id);
 int cleanup_job_directory(int job_id);
 
 #endif

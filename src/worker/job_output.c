@@ -39,10 +39,51 @@ static int remove_dir_recursive(const char *path) {
     return rmdir(path);
 }
 
-/* wipe temporary per-job sandbox folder /tmp/osn_job_<id> */
+/* claim /tmp/osn_job_<id> for this worker PID so an old worker finishing migration won't wipe it */
+void claim_job_directory(int job_id) {
+    char dir_path[512];
+    snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
+    mkdir(dir_path, 0755);
+
+    char owner_path[576];
+    snprintf(owner_path, sizeof(owner_path), "%s/.owner", dir_path);
+    long prev_owner = 0;
+    FILE *rf = fopen(owner_path, "r");
+    if (rf) {
+        if (fscanf(rf, "%ld", &prev_owner) != 1) prev_owner = 0;
+        fclose(rf);
+    }
+
+    long my_pid = (long)getpid();
+    if (prev_owner > 0 && prev_owner != my_pid) {
+        char old_log[576];
+        snprintf(old_log, sizeof(old_log), "%s/output.log", dir_path);
+        unlink(old_log);
+    }
+
+    FILE *wf = fopen(owner_path, "w");
+    if (wf) {
+        fprintf(wf, "%ld\n", my_pid);
+        fclose(wf);
+    }
+}
+
+/* wipe temporary per-job sandbox folder /tmp/osn_job_<id> if still owned by this worker */
 int cleanup_job_directory(int job_id) {
     char dir_path[512];
     snprintf(dir_path, sizeof(dir_path), "/tmp/osn_job_%d", job_id);
+
+    char owner_path[576];
+    snprintf(owner_path, sizeof(owner_path), "%s/.owner", dir_path);
+    FILE *rf = fopen(owner_path, "r");
+    if (rf) {
+        long owner_pid = 0;
+        if (fscanf(rf, "%ld", &owner_pid) == 1 && owner_pid > 0 && owner_pid != (long)getpid()) {
+            fclose(rf);
+            return 0;
+        }
+        fclose(rf);
+    }
     return remove_dir_recursive(dir_path);
 }
 

@@ -194,10 +194,10 @@ int setup_child_sandbox(int job_id, const char *binary_path, bool is_path_comman
         setrlimit(RLIMIT_CPU, &rl_cpu);
     }
 
-    /* sec 5a step 4: cap virtual address space via RLIMIT_AS */
+    /* sec 5a step 4: cap virtual address space with headroom so RSS telemetry catches leaks cleanly */
     if (ram_mb > 0) {
         struct rlimit rl_as;
-        rlim_t ram_bytes = (rlim_t)ram_mb * 1024ULL * 1024ULL;
+        rlim_t ram_bytes = ((rlim_t)ram_mb + 64ULL) * 1024ULL * 1024ULL;
         rl_as.rlim_cur = ram_bytes;
         rl_as.rlim_max = ram_bytes;
         setrlimit(RLIMIT_AS, &rl_as);

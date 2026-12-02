@@ -229,6 +229,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     }
 
     log_line(tag, "Job %d ASSIGNED, forking...", job_id);
+    claim_job_directory(job_id);
 
     char bin_path[MAX_PATH_LEN];
     strncpy(bin_path, dispatch->binary_name, sizeof(bin_path) - 1);
@@ -301,6 +302,7 @@ int job_manager_start_job(JobManager *jm, WorkerContext *ctx, const JobDispatchP
     aj->start_time = time(NULL);
     aj->is_running = true;
     aj->killed_by_watchdog = false;
+    aj->killed_by_memory = false;
     aj->cancelled = false;
     aj->log_offset = 0;
     aj->last_tail_ms = worker_get_time_ms();
@@ -396,6 +398,24 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
             kill(aj->pid, SIGKILL);
         }
 
+        /* sec 5a: RSS memory watchdog so jobs exceeding -ram fail with Memory limit exceeded */
+        if (aj->ram_mb > 0 && !aj->killed_by_memory && !aj->killed_by_watchdog && !aj->cancelled) {
+            JobTelemetry telem;
+            if (read_process_telemetry(aj->pid, &telem) == 0) {
+                aj->last_telemetry = telem;
+                if (telem.current_ram_mb > aj->peak_ram_mb) {
+                    aj->peak_ram_mb = telem.current_ram_mb;
+                }
+                if (telem.current_ram_mb > (uint32_t)aj->ram_mb) {
+                    log_line(tag, "Job %d memory limit exceeded (%uMB > %dMB limit). Sending SIGKILL...",
+                             aj->job_id, telem.current_ram_mb, aj->ram_mb);
+                    aj->killed_by_memory = true;
+                    kill(-aj->pid, SIGKILL);
+                    kill(aj->pid, SIGKILL);
+                }
+            }
+        }
+
         /* poll waitpid(WNOHANG) to reap child immediately when it exits */
         int status = 0;
         pid_t res = waitpid(aj->pid, &status, WNOHANG);
@@ -424,6 +444,12 @@ void job_manager_check_timeouts_and_reap(JobManager *jm, WorkerContext *ctx) {
                 upd.term_signal = htonl(term_signal);
                 snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Wall-clock timeout exceeded (%ds limit)",
                          aj->time_limit_sec);
+            } else if (aj->killed_by_memory) {
+                state = JOB_STATE_FAILED;
+                term_signal = SIGKILL;
+                upd.term_signal = htonl(term_signal);
+                snprintf(upd.diagnosis, sizeof(upd.diagnosis), "Memory limit exceeded (%dMB limit)",
+                         aj->ram_mb);
             } else if (WIFEXITED(status)) {
                 exit_code = WEXITSTATUS(status);
                 upd.exit_code = htonl(exit_code);

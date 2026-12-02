@@ -140,7 +140,8 @@ int job_manager_handle_checkpoint_data(JobManager *jm, WorkerContext *ctx, const
     log_line(tag, "Job %d: Received checkpoint #%d (%u bytes) from scheduler",
              job_id, cp_num, cp_sz);
 
-    /* sec 14: make sure checkpoint dir exists so saved state can be dropped in before fork */
+    /* sec 14: claim sandbox before setup so old worker's late cleanup cannot erase restored checkpoint */
+    claim_job_directory(job_id);
     setup_job_checkpoint_dir(job_id);
 
     char cp_dir[512];
