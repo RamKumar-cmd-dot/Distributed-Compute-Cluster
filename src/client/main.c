@@ -142,22 +142,18 @@ int main(int argc, char *argv[]) {
     char fallback_ip[64] = {0};
     int fallback_port = 0;
 
-    /* parse optional positional <fallback_ip> <fallback_port> before dashed options */
-    int idx = 1;
-    if (idx < argc && argv[idx][0] != '-') {
-        snprintf(fallback_ip, sizeof(fallback_ip), "%s", argv[idx++]);
-        if (idx < argc && argv[idx][0] != '-') {
-            fallback_port = atoi(argv[idx++]);
-        }
-    }
-
-    while (idx < argc) {
+    /* parse optional <fallback_ip> <fallback_port> and dashed flags in any order */
+    for (int idx = 1; idx < argc; idx++) {
         if (strcmp(argv[idx], "-user") == 0 && idx + 1 < argc) {
             snprintf(username, sizeof(username), "%s", argv[++idx]);
         } else if (strcmp(argv[idx], "-discovery-port") == 0 && idx + 1 < argc) {
             discovery_port = atoi(argv[++idx]);
+        } else if (argv[idx][0] != '-' && fallback_ip[0] == '\0') {
+            snprintf(fallback_ip, sizeof(fallback_ip), "%s", argv[idx]);
+            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
+                fallback_port = atoi(argv[++idx]);
+            }
         }
-        idx++;
     }
 
     /* catch Ctrl+C so logs -f exits gracefully without killing the whole client REPL */

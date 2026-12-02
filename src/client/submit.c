@@ -7,6 +7,14 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 
+static bool is_submit_option(const char *tok) {
+    return strcmp(tok, "-cores") == 0 || strcmp(tok, "-ram") == 0 ||
+           strcmp(tok, "-time") == 0 || strcmp(tok, "-prio") == 0 ||
+           strcmp(tok, "-gpu") == 0 || strcmp(tok, "-preemptible") == 0 ||
+           strcmp(tok, "-group") == 0 || strcmp(tok, "-every") == 0 ||
+           strcmp(tok, "-depends-on") == 0;
+}
+
 /* sec 3 / 8 / 12: parse submit CLI args, validate flags, hash binary, and submit job to scheduler */
 void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd_line) {
     char copy[1024];
@@ -28,10 +36,10 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
         return;
     }
 
-    /* find first '-' option flag; everything before it belongs to the binary path + its arguments */
+    /* find first submit option flag so program arguments like '-la' stay part of command */
     int flag_start = num_tokens;
     for (int i = 1; i < num_tokens; i++) {
-        if (tokens[i][0] == '-') {
+        if (is_submit_option(tokens[i])) {
             flag_start = i;
             break;
         }
@@ -112,6 +120,9 @@ void client_handle_submit_cmd(int sock_fd, const char *username, const char *cmd
                 }
                 d_tok = strtok_r(NULL, ",", &d_save);
             }
+        } else {
+            printf("[Client] Error: Unknown or incomplete option '%s'.\n", tokens[i]);
+            return;
         }
     }
 

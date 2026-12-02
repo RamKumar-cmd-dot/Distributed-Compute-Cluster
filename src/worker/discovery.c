@@ -75,6 +75,10 @@ int discover_scheduler(int discovery_port, char *out_sched_ip, size_t ip_len, in
 
         /* wait for scheduler's MSG_DISCOVERY_RESP packet */
         ssize_t n = recvfrom(udp_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from_addr, &from_len);
+        if (n < 0 && errno == EINTR) {
+            close(udp_fd);
+            return -1;
+        }
         if (n >= (ssize_t)(sizeof(MsgHeader) + sizeof(DiscoveryRespPayload))) {
             MsgHeader *resp_hdr = (MsgHeader *)buf;
             if (ntohl(resp_hdr->magic) == PROTO_MAGIC && ntohs(resp_hdr->msg_type) == MSG_DISCOVERY_RESP) {

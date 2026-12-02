@@ -273,17 +273,8 @@ int main(int argc, char *argv[]) {
     g_ctx.discovery_port = DEFAULT_DISCOVERY_PORT;
     g_ctx.running = true;
 
-    /* parse optional positional <scheduler_ip> <scheduler_port> fallback before dashed flags */
-    int idx = 1;
-    if (idx < argc && argv[idx][0] != '-') {
-        strncpy(g_ctx.fallback_ip, argv[idx++], sizeof(g_ctx.fallback_ip) - 1);
-        if (idx < argc && argv[idx][0] != '-') {
-            g_ctx.fallback_port = atoi(argv[idx++]);
-        }
-    }
-
-    /* parse hardware capacity flags (-cores, -ram, -gpu) and discovery port */
-    while (idx < argc) {
+    /* parse hardware flags (-cores, -ram, -gpu, -discovery-port) and optional <ip> <port> in any order */
+    for (int idx = 1; idx < argc; idx++) {
         if (strcmp(argv[idx], "-cores") == 0 && idx + 1 < argc) {
             g_ctx.cores = atoi(argv[++idx]);
         } else if (strcmp(argv[idx], "-ram") == 0 && idx + 1 < argc) {
@@ -292,12 +283,16 @@ int main(int argc, char *argv[]) {
             g_ctx.gpu = atoi(argv[++idx]);
         } else if (strcmp(argv[idx], "-discovery-port") == 0 && idx + 1 < argc) {
             g_ctx.discovery_port = atoi(argv[++idx]);
+        } else if (argv[idx][0] != '-' && g_ctx.fallback_ip[0] == '\0') {
+            strncpy(g_ctx.fallback_ip, argv[idx], sizeof(g_ctx.fallback_ip) - 1);
+            if (idx + 1 < argc && argv[idx + 1][0] != '-') {
+                g_ctx.fallback_port = atoi(argv[++idx]);
+            }
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[idx]);
             print_usage(argv[0]);
             return 1;
         }
-        idx++;
     }
 
     if (g_ctx.cores <= 0 || g_ctx.ram_mb <= 0) {
@@ -320,12 +315,17 @@ int main(int argc, char *argv[]) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    /* outer reconnect loop keeps trying to reach scheduler unless discovery fails with no fallback */
+    /* sec 2b/2c: exit on initial startup if no fallback exists, otherwise re-discover and reconnect after drops */
+    bool ever_connected = false;
     while (g_ctx.running) {
         if (worker_connect_and_register(&g_ctx) == 0) {
+            ever_connected = true;
             run_worker_loop(&g_ctx);
         } else {
-            if (g_ctx.fallback_ip[0] == '\0' || g_ctx.fallback_port <= 0) {
+            if (!g_ctx.running || g_ctx.draining) {
+                break;
+            }
+            if (!ever_connected && (g_ctx.fallback_ip[0] == '\0' || g_ctx.fallback_port <= 0)) {
                 return 1;
             }
             sleep(2);

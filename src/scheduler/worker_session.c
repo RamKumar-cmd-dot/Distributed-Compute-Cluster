@@ -129,7 +129,6 @@ void scheduler_handle_worker_session(SchedulerContext *ctx, int worker_id, int s
                     pthread_mutex_lock(&ctx->workers_lock);
                     scheduler_worker_remove_cached_hash(ctx, worker_id, mp->binary_hash);
                     WorkerInfo *w = scheduler_find_worker_by_id(ctx, worker_id);
-                    pthread_mutex_unlock(&ctx->workers_lock);
 
                     /* sec 13: credit resources back and requeue so next dispatch attaches raw binary bytes */
                     pthread_mutex_lock(&ctx->queue_lock);
@@ -142,6 +141,7 @@ void scheduler_handle_worker_session(SchedulerContext *ctx, int worker_id, int s
                         }
                     }
                     pthread_mutex_unlock(&ctx->queue_lock);
+                    pthread_mutex_unlock(&ctx->workers_lock);
                     scheduler_trigger_scheduling(ctx);
                 }
                 break;

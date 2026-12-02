@@ -54,10 +54,13 @@ int scheduler_get_job_status(SchedulerContext *ctx, int job_id, JobStatusRespPay
 int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username, char *msg_out, size_t msg_len) {
     if (!ctx) return -1;
 
+    /* obey global lock hierarchy workers_lock -> queue_lock to prevent ABBA deadlock */
+    pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
     JobInfo *job = scheduler_find_job(ctx, job_id);
     if (!job) {
         pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
         if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
         return STATUS_ERR_NOT_FOUND;
     }
@@ -66,6 +69,7 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
     if (job->state == JOB_STATE_COMPLETED || job->state == JOB_STATE_FAILED ||
         job->state == JOB_STATE_FAILED_PERMANENT || job->state == JOB_STATE_CANCELLED) {
         pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
         if (msg_out) snprintf(msg_out, msg_len, "Job %d is already %s.", job_id, job_state_str(job->state));
         return STATUS_ERR_INVALID_REQ;
     }
@@ -81,14 +85,12 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
         job->end_time = time(NULL);
         snprintf(job->diagnosis, sizeof(job->diagnosis), "Cancelled by user");
 
-        pthread_mutex_lock(&ctx->workers_lock);
         WorkerInfo *w = scheduler_find_worker_by_id(ctx, job->assigned_worker_id);
         if (w) {
             scheduler_credit_worker_resources(w, job);
             worker_to_kill = w->id;
             worker_sock = w->sock_fd;
         }
-        pthread_mutex_unlock(&ctx->workers_lock);
     } else {
         /* queued or waiting job: flip directly to CANCELLED */
         job->state = JOB_STATE_CANCELLED;
@@ -101,6 +103,7 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
     scheduler_release_preemption_holds(ctx, job_id);
 
     pthread_mutex_unlock(&ctx->queue_lock);
+    pthread_mutex_unlock(&ctx->workers_lock);
 
     /* send MSG_WORKER_JOB_KILL outside locks so network write cannot stall queue/workers locks */
     if (worker_to_kill > 0 && worker_sock >= 0) {
@@ -138,10 +141,13 @@ int scheduler_cancel_job(SchedulerContext *ctx, int job_id, const char *username
 int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *username, int *from_worker_id_out, int *checkpoint_seq_out, char *msg_out, size_t msg_len) {
     if (!ctx) return -1;
 
+    /* obey global lock hierarchy workers_lock -> queue_lock */
+    pthread_mutex_lock(&ctx->workers_lock);
     pthread_mutex_lock(&ctx->queue_lock);
     JobInfo *job = scheduler_find_job(ctx, job_id);
     if (!job) {
         pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
         if (msg_out) snprintf(msg_out, msg_len, "Job %d not found.", job_id);
         return STATUS_ERR_NOT_FOUND;
     }
@@ -149,6 +155,7 @@ int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *usernam
     if (job->state != JOB_STATE_RUNNING) {
         JobState st = job->state;
         pthread_mutex_unlock(&ctx->queue_lock);
+        pthread_mutex_unlock(&ctx->workers_lock);
         if (msg_out) snprintf(msg_out, msg_len, "Job %d is not RUNNING (current state: %s).",
                              job_id, job_state_str(st));
         return STATUS_ERR_INVALID_REQ;
@@ -165,13 +172,11 @@ int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *usernam
     /* refund source worker's capacity right away */
     int worker_sock = -1;
     if (from_worker_id > 0) {
-        pthread_mutex_lock(&ctx->workers_lock);
         WorkerInfo *w = scheduler_find_worker_by_id(ctx, from_worker_id);
         if (w) {
             scheduler_credit_worker_resources(w, job);
             worker_sock = w->sock_fd;
         }
-        pthread_mutex_unlock(&ctx->workers_lock);
     }
 
     /* sec 14: return to QUEUED without incrementing attempts; tag origin worker so scheduler prefers another node */
@@ -182,6 +187,7 @@ int scheduler_migrate_job(SchedulerContext *ctx, int job_id, const char *usernam
     job->migrated_from_worker_id = from_worker_id;
 
     pthread_mutex_unlock(&ctx->queue_lock);
+    pthread_mutex_unlock(&ctx->workers_lock);
 
     /* instruct old worker to SIGTERM -> wait up to 2s for final checkpoint -> SIGKILL */
     if (from_worker_id > 0 && worker_sock >= 0) {
