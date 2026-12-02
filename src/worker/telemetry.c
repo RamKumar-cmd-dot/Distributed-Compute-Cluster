@@ -96,6 +96,10 @@ int read_process_telemetry(pid_t pid, JobTelemetry *out_telem) {
                "%c %d %d %d %d %d %lu %lu %lu %lu %lu %lu %lu",
                &state, &ppid, &pgrp, &session, &tty_nr, &tpgid, &flags,
                &minflt, &cminflt, &majflt, &cmajflt, &utime, &stime) >= 13) {
+        if (state == 'Z' || state == 'X') {
+            /* unreaped zombie/dead process has zeroed /proc/pid/statm RSS; preserve last valid sample */
+            return -1;
+        }
         out_telem->page_faults = (uint64_t)(minflt + majflt);
 
         /* divide ticks by clock frequency (_SC_CLK_TCK, usually 100 Hz) to get seconds */

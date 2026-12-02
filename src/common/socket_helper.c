@@ -9,6 +9,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <ifaddrs.h>
 #include <sys/time.h>
 
 #ifndef MSG_NOSIGNAL
@@ -241,4 +243,30 @@ int create_udp_listener(int port) {
         return -1;
     }
     return fd;
+}
+
+/* transmit UDP probe to 255.255.255.255, every UP interface's subnet broadcast, and loopback */
+void broadcast_udp_packet(int fd, int port, const void *pkt, size_t len) {
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(fd, pkt, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0 && ifap != NULL) {
+        for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+            if (!(ifa->ifa_flags & IFF_UP) || !(ifa->ifa_flags & IFF_BROADCAST)) continue;
+            if (!ifa->ifa_broadaddr || ifa->ifa_broadaddr->sa_family != AF_INET) continue;
+            struct sockaddr_in bcast = *(struct sockaddr_in *)ifa->ifa_broadaddr;
+            bcast.sin_port = htons(port);
+            sendto(fd, pkt, len, 0, (struct sockaddr *)&bcast, sizeof(bcast));
+        }
+        freeifaddrs(ifap);
+    }
+
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(fd, pkt, len, 0, (struct sockaddr *)&dst, sizeof(dst));
 }

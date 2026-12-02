@@ -392,7 +392,7 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
                 log_line("SCHEDULER", "Job %d: %s already cached (sha1 %s) on Worker %d, not sending",
                          job->id, job->binary_path, job->binary_hash, best->id);
             /* branch 2: cache miss / first run -> read binary file, attach bytes, and mark cached on worker */
-            } else if (!is_path && job->binary_hash[0] != '\0') {
+            } else if (!is_path) {
                 int bfd = open(bin_file, O_RDONLY);
                 if (bfd >= 0) {
                     struct stat st;
@@ -403,9 +403,14 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
                         char *buf = malloc(total_len);
                         if (buf) {
                             memcpy(buf, &dp, sizeof(dp));
-                            ssize_t rd = read(bfd, buf + sizeof(JobDispatchPayload), bin_size);
+                            ssize_t rd_tot = 0;
+                            while (rd_tot < (ssize_t)bin_size) {
+                                ssize_t n = read(bfd, buf + sizeof(JobDispatchPayload) + rd_tot, (size_t)bin_size - (size_t)rd_tot);
+                                if (n <= 0) break;
+                                rd_tot += n;
+                            }
                             close(bfd);
-                            if (rd == (ssize_t)bin_size) {
+                            if (rd_tot == (ssize_t)bin_size) {
                                 if (has_cp && cp_sz > 0) {
                                     memcpy(buf + sizeof(JobDispatchPayload) + bin_size, cp_bytes, cp_sz);
                                 }
@@ -415,7 +420,8 @@ void scheduler_run_scheduling_pass(SchedulerContext *ctx) {
                                     scheduler_worker_add_cached_hash(ctx, best->id, job->binary_hash);
                                 }
                                 log_line("SCHEDULER", "Job %d: sent %s (%u bytes, sha1 %s) -> Worker %d",
-                                         job->id, job->binary_path, bin_size, job->binary_hash, best->id);
+                                         job->id, job->binary_path, bin_size,
+                                         job->binary_hash[0] ? job->binary_hash : "none", best->id);
                                 goto after_dispatch_send;
                             }
                             free(buf);

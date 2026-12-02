@@ -38,20 +38,6 @@ int client_discover_scheduler(int discovery_port,
         return DISCOVERY_ERROR;
     }
 
-    /* LAN broadcast target (255.255.255.255) */
-    struct sockaddr_in bcast_addr;
-    memset(&bcast_addr, 0, sizeof(bcast_addr));
-    bcast_addr.sin_family = AF_INET;
-    bcast_addr.sin_port = htons(discovery_port);
-    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    /* loopback target so single-machine runs still work if subnet broadcast is filtered */
-    struct sockaddr_in loop_addr;
-    memset(&loop_addr, 0, sizeof(loop_addr));
-    loop_addr.sin_family = AF_INET;
-    loop_addr.sin_port = htons(discovery_port);
-    inet_pton(AF_INET, "127.0.0.1", &loop_addr.sin_addr);
-
     /* build packed MSG_DISCOVERY_REQ datagram */
     struct {
         MsgHeader hdr;
@@ -68,8 +54,7 @@ int client_discover_scheduler(int discovery_port,
 
     /* probe up to DISCOVERY_RETRY_COUNT times (2s poll wait per attempt) */
     for (int attempt = 1; attempt <= DISCOVERY_RETRY_COUNT; attempt++) {
-        sendto(fd, &req_pkt, sizeof(req_pkt), 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
-        sendto(fd, &req_pkt, sizeof(req_pkt), 0, (struct sockaddr *)&loop_addr, sizeof(loop_addr));
+        broadcast_udp_packet(fd, discovery_port, &req_pkt, sizeof(req_pkt));
 
         struct pollfd pfd;
         pfd.fd = fd;

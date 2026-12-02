@@ -23,5 +23,6 @@ int set_socket_nonblocking(int fd, bool nonblock);
 /* UDP discovery helpers */
 int create_udp_broadcast_socket(void);
 int create_udp_listener(int port);
+void broadcast_udp_packet(int fd, int port, const void *pkt, size_t len);
 
 #endif

@@ -36,19 +36,6 @@ int discover_scheduler(int discovery_port, char *out_sched_ip, size_t ip_len, in
     tv.tv_usec = 0;
     setsockopt(udp_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    /* prepare both broadcast (LAN) and loopback (same-host WSL/local) destination addresses */
-    struct sockaddr_in bcast_addr;
-    memset(&bcast_addr, 0, sizeof(bcast_addr));
-    bcast_addr.sin_family = AF_INET;
-    bcast_addr.sin_port = htons(discovery_port);
-    bcast_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    struct sockaddr_in loopback_addr;
-    memset(&loopback_addr, 0, sizeof(loopback_addr));
-    loopback_addr.sin_family = AF_INET;
-    loopback_addr.sin_port = htons(discovery_port);
-    loopback_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
     /* build UDP discovery request packet tagged with sender_type="worker" */
     MsgHeader req_hdr;
     req_hdr.magic = htonl(PROTO_MAGIC);
@@ -64,10 +51,9 @@ int discover_scheduler(int discovery_port, char *out_sched_ip, size_t ip_len, in
     memcpy(packet, &req_hdr, sizeof(req_hdr));
     memcpy(packet + sizeof(req_hdr), &req_payload, sizeof(req_payload));
 
-    /* retry broadcast + loopback probe up to DISCOVERY_RETRY_COUNT times */
+    /* retry broadcast + subnet + loopback probes up to DISCOVERY_RETRY_COUNT times */
     for (int attempt = 1; attempt <= DISCOVERY_RETRY_COUNT; attempt++) {
-        sendto(udp_fd, packet, sizeof(packet), 0, (struct sockaddr *)&bcast_addr, sizeof(bcast_addr));
-        sendto(udp_fd, packet, sizeof(packet), 0, (struct sockaddr *)&loopback_addr, sizeof(loopback_addr));
+        broadcast_udp_packet(udp_fd, discovery_port, packet, sizeof(packet));
 
         char buf[sizeof(MsgHeader) + sizeof(DiscoveryRespPayload) + 128];
         struct sockaddr_in from_addr;
